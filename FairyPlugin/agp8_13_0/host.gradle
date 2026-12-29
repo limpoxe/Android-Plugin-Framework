@@ -1,4 +1,3 @@
-import org.gradle.api.internal.artifacts.DefaultProjectComponentIdentifier
 import org.xml.sax.Attributes
 import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
@@ -6,15 +5,13 @@ import org.xml.sax.helpers.DefaultHandler
 import javax.xml.parsers.ParserConfigurationException
 import javax.xml.parsers.SAXParser
 import javax.xml.parsers.SAXParserFactory
-import java.util.jar.JarEntry
-import java.util.jar.JarOutputStream
 import java.util.regex.Pattern
-import java.util.zip.CRC32
-import java.util.zip.CheckedOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
-import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+
+apply from: buildscript.sourceURI.resolve('minify.gradle')
+def fairyMinify = extensions.findByName('fairyMinify')
 
 configurations {
     innerPlugin
@@ -37,10 +34,6 @@ class FaiyExt {
     //此功能请谨慎使用，否则可能引起插件崩溃
     private String compatibleWithHostVersion = null
 
-    //根据宿主的依赖树，生成需要在插件中排除的包配置(插件编译时依赖此配)
-    //避免插件和宿主同时包含同一个依赖
-    private List<String> modulesShouldBeKept = null
-
     public String getPluginProcess() {
         return pluginProcess
     }
@@ -57,38 +50,93 @@ class FaiyExt {
         this.compatibleWithHostVersion = compatibleVersion
     }
 
-    public boolean shouldBeKept(String moduleIdentifier) {
-        initDefaultList();
-        for(String module : modulesShouldBeKept) {
-            if (moduleIdentifier.startsWith(module)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     public void setModulesShouldBeKept(List<String> modules) {
-        initDefaultList();
-        this.modulesShouldBeKept.addAll(modules)
-    }
-
-    private void initDefaultList() {
-        if (modulesShouldBeKept == null) {
-            modulesShouldBeKept = new ArrayList<>()
-            //允许插件和宿主同时依赖kotlin基础库代码 否则插件kotlin编译会失败
-            //插件和宿主同时依赖kotlin基础库在运行时不会造成问题，因为kotlin基础库不包含资源
-            modulesShouldBeKept.add("org.jetbrains.kotlin:kotlin-stdlib");
-            modulesShouldBeKept.add("org.jetbrains:annotations");
-            modulesShouldBeKept.add("androidx.annotation:annotation")
-        }
+        if (modules) throw new GradleException('Fairy: modulesShouldBeKept 已不再复制依赖；请在宿主用 api 声明需要对插件开放的库。')
     }
 }
-extensions.create('fairy', FaiyExt)
+def fairyExtension = extensions.create('fairy', FaiyExt)
 
-//generateSourcess时借此文件生成attrs.xml
-android.androidResources.additionalParameters(
-        '--emit-ids', getLayout().getBuildDirectory().getAsFile().get().absolutePath + "/outputs/generated_exported_all_resouces.properties",
-        '--stable-ids', getLayout().getBuildDirectory().getAsFile().get().absolutePath + "/outputs/public_ids.properties")
+def previousBarPath = providers.gradleProperty('fairyPreviousBar').orNull
+if (previousBarPath != null && previousBarPath.trim().isEmpty()) {
+    throw new GradleException('Fairy: -PfairyPreviousBar 需要指定上一版宿主 BAR 的文件路径。')
+}
+def previousBar = previousBarPath == null ? null : rootProject.file(previousBarPath)
+def stableIdsInput = layout.buildDirectory.file(previousBar == null
+        ? 'outputs/public_ids.properties' : 'intermediates/fairyPreviousResourceIds/public_ids.properties')
+def preparePreviousIds = previousBar == null ? null : tasks.register('prepareFairyPreviousResourceIds') {
+    inputs.file(previousBar).withPropertyName('previousBar').withPathSensitivity(PathSensitivity.NONE)
+    outputs.file(stableIdsInput)
+    doLast {
+        byte[] ids
+        try {
+            new ZipFile(previousBar).withCloseable { bar ->
+                def entry = bar.getEntry('generated_exported_all_resouces.properties')
+                if (entry == null || entry.size == 0) {
+                    throw new GradleException("Fairy: 上一版 BAR ${previousBar} 缺少完整资源 ID 表 generated_exported_all_resouces.properties。")
+                }
+                ids = bar.getInputStream(entry).withCloseable { it.bytes }
+            }
+        } catch (IOException error) {
+            throw new GradleException("Fairy: 无法读取上一版宿主 BAR ${previousBar}。", error)
+        }
+        File output = stableIdsInput.get().asFile
+        output.parentFile.mkdirs()
+        output.bytes = ids
+    }
+}
+android.androidResources.additionalParameters('--stable-ids', stableIdsInput.get().asFile.absolutePath)
+
+def minifiedHostVariants = [:]
+def hostExports = [:]
+def modernVariants = [:]
+// Applied scripts do not inherit the consuming build's AGP compilation classpath.
+def agpLoader = androidComponents.class.classLoader
+def scopedClasses = agpLoader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
+def scope = agpLoader.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope')
+def projectClassesScope = scope.getField('PROJECT').get(null)
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    String name = variant.name
+    if (variant.shrinkResources) {
+        throw new GradleException("[Fairy] 宿主变体 ${name} 开启了资源压缩（shrinkResources），导出的 BAR 会导致插件 AAPT2 资源链接失败。请将宿主的 shrinkResources 设为 false；可保留 R8 代码混淆。")
+    }
+    modernVariants[name] = variant
+    def runtime = variant.runtimeConfiguration
+    def artifacts = runtime.incoming.artifactView {
+        attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'android-classes-jar')
+    }.artifacts
+    def exported = tasks.register("export${name.capitalize()}FairyDependencies", FairyHostDependencies) {
+        runtimeFiles.from(artifacts.artifactFiles)
+        origins.set(artifacts.resolvedArtifacts)
+        publicModules.set(providers.provider {
+            def compile = variant.compileConfiguration
+            def roots = compile.hierarchy.findAll { conf ->
+                conf.name == 'api' || (conf.name.endsWith('Api') && !conf.name.endsWith('CompileOnlyApi') && conf.name != 'compileOnlyApi')
+            }.collectMany { it.dependencies.toList() }
+            def apiGraph = compile.copyRecursive { dependency -> roots.contains(dependency) }
+            def pins = runtime.incoming.resolutionResult.allComponents.collect { it.id }
+                    .findAll { it instanceof ModuleComponentIdentifier }
+            if (pins) {
+                apiGraph.resolutionStrategy.force(pins.collect { "${it.group}:${it.module}:${it.version}".toString() } as String[])
+            }
+            apiGraph.incoming.resolutionResult.allDependencies.each { edge ->
+                if (edge instanceof UnresolvedDependencyResult) {
+                    throw new GradleException("Fairy: 无法解析宿主 API 依赖 ${edge.requested}。", edge.failure)
+                }
+            }
+            apiGraph.incoming.resolutionResult.allComponents.collect { it.id }
+                    .findAll { it instanceof ModuleComponentIdentifier }
+                    .collect { "${it.group}:${it.module}:${it.version}".toString() } as Set
+        })
+        baseline.set(layout.buildDirectory.file("intermediates/fairyBaseline/${variant.dirName}/host_classes.jar"))
+        contract.set(layout.buildDirectory.dir("intermediates/fairyBaseline/${variant.dirName}/fairy-dependencies"))
+    }
+    variant.artifacts.forScope(projectClassesScope).use(exported).toGet(scopedClasses, { it.jars }, { it.dirs })
+    hostExports[name] = exported
+    if (variant.isMinifyEnabled()) {
+        if (fairyMinify == null) throw new GradleException('Fairy: 混淆宿主需要加载 minify.gradle。')
+        minifiedHostVariants[name] = fairyMinify.prepareHost(variant, exported, FairyHostDependencies)
+    }
+}
 
 afterEvaluate {
 
@@ -101,72 +149,58 @@ afterEvaluate {
         innerPluginApkList << file.absolutePath
     }
 
-    for (variant in android.applicationVariants) {
-
-        def varName = variant.name;
-        def buildTypeName = variant.buildType.name
+    for (legacyVariant in android.applicationVariants) {
+        def variant = modernVariants[legacyVariant.name]
+        def varName = variant.name
+        def buildTypeName = variant.buildType
         def flavorName = variant.flavorName
-        def varDirName =  variant.dirName
-        def rtConfig = variant.runtimeConfiguration
+        def varDirName = legacyVariant.dirName
+        def baselineOutputs = layout.buildDirectory.dir("intermediates/fairyBaseline/${varDirName}")
+        def exported = hostExports[varName]
+        def hostInfoFile = baselineOutputs.map { it.file('HostInfo.prop') }
+        def hostClassesFile = exported.flatMap { it.baseline }
 
         println 'Check Env : variant=' + varName +  ", buildTypeName=" + buildTypeName + ", flavorName=" + flavorName + ", varDirName=" + varDirName
 
-        variant.getPreBuildProvider().configure {
-            it.doLast {
-                if (rtConfig.isCanBeResolved() && rtConfig.getResolutionAlternatives() == null) {
-                    TreeSet hashSet = new TreeSet()
-                    rtConfig.getIncoming().getResolutionResult().getRoot().getDependencies().each() { dependencyResult->
-                        if (dependencyResult instanceof ResolvedDependencyResult) {
-                            add(hashSet, dependencyResult, false)
-                        }
-                    }
-                    File dependenciesScript = new File("${project.buildDir}/outputs/host_dependencies.gradle")
-                    dependenciesScript.getParentFile().mkdirs()
-                    dependenciesScript.write("// This file is automatically generated by Host Script\n")
-                    dependenciesScript.append("// variant is ${varName}\n")
-                    dependenciesScript.append("configurations {\n")
-                    hashSet.each { moduleFullName->
-                        dependenciesScript.append(moduleFullName + "\n")
-                    }
-                    dependenciesScript.append("}\n")
-                }
-            }
-        }
-
-        variant.getMergeResourcesProvider().configure {
-            it.doLast {
+        legacyVariant.getMergeResourcesProvider().configure { mergeTask ->
+            def patchDir = layout.buildDirectory.dir("outputs/theme_patch/${varDirName}")
+            // AGP 的 merged.dir 只保留本轮重写的 values，未编译资源输出才保存完整合并结果。
+            def mergedResources = mergeTask.mergedNotCompiledResourcesOutputDirectory
+            mergedResources.set(layout.buildDirectory.dir("intermediates/fairyThemeMergedResources/${varDirName}"))
+            mergeTask.outputs.dir(patchDir)
+            mergeTask.doLast {
                 println '生成一份主题patch包，编译非独立插件时需要此包'
 
-                File patchDir = new File(getLayout().getBuildDirectory().getAsFile().get().absolutePath, "outputs/theme_patch/" + varDirName);
-                patchDir.mkdirs();
-
-                //导出一份主题包备用，编译非独立插件时需要
-                createThemePatch(varName, buildTypeName, patchDir);
+                File output = patchDir.get().asFile
+                project.delete(output)
+                output.mkdirs()
+                createThemePatch(mergedResources.get().asFile, buildTypeName, output)
             }
         }
 
-        variant.getMergeAssetsProvider().configure {
-            it.setOnlyIf { true }
-            it.outputs.upToDateWhen { false }
-            it.doLast {
-
-                //检查内置插件坐标是否存在，不存在给出提示
+        // 继续在合并后覆盖；generated assets 会经过 AGP 的过滤和优先级规则。
+        legacyVariant.getMergeAssetsProvider().configure { mergeAssets ->
+            mergeAssets.setOnlyIf { true }
+            mergeAssets.outputs.upToDateWhen { false }
+            mergeAssets.doLast {
                 innerPluginApkList.each { innerAPK ->
                     if (!file(innerAPK).exists()) {
                         println "引用的插件apk文件不存在，可能插件apk还未编译完成，或者宿主innerPlugin配置的路径错误：" + innerAPK
                     }
                 }
 
-                copy {
-                    println '复制宿主依赖的内置插件到merge后的assets目录\n' + innerPluginApkList + "\n" + outputDir.orNull
+                def mergedAssets = mergeAssets.outputDir
+                project.copy {
+                    println '复制宿主依赖的内置插件到merge后的assets目录\n' + innerPluginApkList + "\n" + mergedAssets.orNull
                     from files(innerPluginApkList)
-                    into(outputDir)
+                    into(mergedAssets)
                 }
             }
         }
 
-        tasks.findByName("process${varName.capitalize()}Manifest").doLast {
-            fileTree(multiApkManifestOutputDirectory).include("**/AndroidManifest.xml").each { manifestFile->
+        boolean hostMinified = minifiedHostVariants.containsKey(varName)
+        def updateManifest = { manifestTask, String pluginProcessName, String compatibleWithHostVersion ->
+            fileTree(manifestTask.multiApkManifestOutputDirectory).include("**/AndroidManifest.xml").each { manifestFile ->
                 println '正在检查Manifest中的插件配置是否正确' + manifestFile.absolutePath
 
                 def originManifestContent = manifestFile.getText('UTF-8')
@@ -179,13 +213,8 @@ afterEvaluate {
                 def matcher = pattern.matcher(originManifestContent);
                 if (matcher.find()) {
                     def versionName = matcher.group(1)
-                    //File hostInfo = new File("${project.buildDir}/outputs/HostInfo-" + tastName.replace("process","").replace("Resources", "") + ".prop")
-                    println 'HostInfo.prop没有单独命名，有多个favor时文件会生成多个并覆盖，如果不同favor间版本号不同会导致基线包信息生成错误！！'
-                    File hostInfo = new File("${getLayout().getBuildDirectory().getAsFile().get()}/outputs/HostInfo.prop")
-                    if (hostInfo.exists()) {
-                        hostInfo.delete()
-                    }
-                    //没有单独命名，有多个abi时文件会覆盖
+                    File hostInfo = hostInfoFile.get().asFile
+                    hostInfo.parentFile.mkdirs()
                     println '正在生成文件' + hostInfo.absolutePath
                     hostInfo.write("#Host Manifest CREATED AT " + new Date().format("yyyy-MM-dd HH:mm::ss"))
                     hostInfo.append("\nhost.versionCode=" + android.defaultConfig.versionCode)
@@ -195,7 +224,7 @@ afterEvaluate {
                     hostInfo.append("\nhost.flavorName=" + flavorName)
                     hostInfo.append("\nhost.varName=" + varName)
                     hostInfo.append("\nhost.varDirName=" + varDirName)
-                    hostInfo.append("\nhost.minifyEnabled=" + variant.buildType.minifyEnabled)
+                    hostInfo.append("\nhost.minifyEnabled=" + hostMinified)
                     def packageName = android.defaultConfig.applicationId
                     if (android.buildTypes[buildTypeName].applicationIdSuffix != null) {
                         packageName = packageName + android.buildTypes[buildTypeName].applicationIdSuffix;
@@ -206,7 +235,6 @@ afterEvaluate {
 
                 //指定插件进程名，设置为空串或者null即是和宿主同进程
                 //不设置即使用默认进程(:plugin)
-                def pluginProcessName = fairy.pluginProcess
                 if (!":plugin".equals(pluginProcessName)) {
                     def customPluginProcessName = "";
                     if (pluginProcessName != null) {
@@ -224,7 +252,6 @@ afterEvaluate {
                 // 默认插件不能跨宿主版本，也就是说插件版本v1.1, v1.2只能在宿主版本v1上运行，而插件版本v2.1, v2.2只能在宿主版本v2上运行
                 //若在发布宿主版本v2时，同时指定这个版本与宿主v1版本兼容，则插件版本v1.1, v1.2也可以在宿主版本v2上运行
                 //此功能请谨慎使用，否则可能引起插件崩溃
-                def compatibleWithHostVersion = fairy.compatibleWithHostVersion
                 if(compatibleWithHostVersion != null) {
                     originManifestContent = manifestFile.getText('UTF-8')
                     def modifyedManifestContent = originManifestContent.replaceAll("fairy_compatibleWithHostVersion_NOT_SET", compatibleWithHostVersion.trim())
@@ -233,10 +260,29 @@ afterEvaluate {
             }
         }
 
+        // 公开 MERGED_MANIFEST 在逐 APK 合并之前，不能替换这里的逐输出处理。
+        tasks.named("process${varName.capitalize()}Manifest").configure { manifestTask ->
+            String pluginProcessName = fairyExtension.pluginProcess
+            String compatibleWithHostVersion = fairyExtension.compatibleWithHostVersion
+            manifestTask.outputs.file(hostInfoFile)
+            manifestTask.inputs.property('fairyPluginProcess', pluginProcessName).optional(true)
+            manifestTask.inputs.property('fairyCompatibleWithHostVersion', compatibleWithHostVersion).optional(true)
+            manifestTask.inputs.property('fairyHostMinified', hostMinified)
+            manifestTask.doLast { updateManifest(manifestTask, pluginProcessName, compatibleWithHostVersion) }
+        }
+
         tasks.findByName("process${varName.capitalize()}Resources").doFirst {
-            File public_ids = file(getLayout().getBuildDirectory().getAsFile().get().absolutePath + "/outputs/public_ids.properties")
+            File public_ids = stableIdsInput.get().asFile
+            if (previousBar != null) {
+                def applicationId = variant.applicationId.get()
+                if (!public_ids.readLines('UTF-8').any { it.startsWith(applicationId + ':') }) {
+                    throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的资源 ID 表中没有 ${applicationId} 的记录。")
+                }
+                return
+            }
             if (!public_ids.exists()) {
                 def packageName = android.defaultConfig.applicationId
+                public_ids.parentFile.mkdirs()
                 public_ids.write(
                         packageName + ":attr/public_static_final_host_attr_ = 0x7f010000\n" +
                         packageName + ":drawable/public_static_final_host_drawable_ = 0x7f320000\n" +
@@ -263,139 +309,95 @@ afterEvaluate {
             }
         }
 
-        tasks.findByName("process${varName.capitalize()}Resources").doLast {
-            copy {
-                from getLayout().getBuildDirectory().getAsFile().get().absolutePath + "/intermediates/stable_resource_ids_file/${varName}/process${varName.capitalize()}Resources/stableIds.txt"
-                into getLayout().getBuildDirectory().getAsFile().get().absolutePath + "/outputs/"
-                rename { "public_attrs.properties" }
-                filter { String line ->
-                    (line.contains(":attr/") || line.contains("public_static_final_host")) ? line : null
-                }
+        def linkResources = tasks.named("process${varName.capitalize()}Resources")
+        linkResources.configure { linkTask ->
+            if (preparePreviousIds != null) {
+                linkTask.dependsOn(preparePreviousIds)
+                linkTask.inputs.file(stableIdsInput).withPropertyName('fairyPreviousResourceIds')
             }
-
-            //实际上最新版sdk和gradle可以直接指定apk了, 可以不使用.ap_文件
-            //def processResFullName = baseVariant.apkData.fullName
-            copy {
-                println name + ' 编译宿主资源编译完成后导出后缀为.ap_的资源包，此资源包在编译非独立插件时需要此包'
-                from linkedResourcesOutputDir
-                include("*.ap_")
-                into("${getLayout().getBuildDirectory().getAsFile().get()}/outputs/")
-                // 可能有多种favor的ap_, 所以这里设置了重复策略
-                duplicatesStrategy = DuplicatesStrategy.WARN
-                rename(new Transformer<String, String>() {
-                    @Override
-                    String transform(String s) {
-                        //多abi时会相互覆盖，不过对我们而言应该没什么影响
-                        println "rename: " + s
-                        return "resources.ap_"
-                    }
-                })
-            }
-        }
-
-        tasks.findByName("bundle${varName.capitalize()}ClassesToCompileJar").doLast {
-            copy {
-                from(getLayout().getBuildDirectory().getAsFile().get().absolutePath + '/intermediates/compile_app_classes_jar/' + varName + "/" + name) {
-                    include "classes.jar"
+            linkTask.outputs.files(['generated_exported_all_resouces.properties', 'public_attrs.properties', 'resources.ap_'].collect {
+                baselineOutputs.map { dir -> dir.file(it) }
+            })
+            linkTask.doLast {
+                File stableIds = linkTask.stableIdsOutputFileProperty.get().asFile
+                project.copy {
+                    from stableIds
+                    into baselineOutputs
+                    rename { 'generated_exported_all_resouces.properties' }
                 }
-                into(getLayout().getBuildDirectory().getAsFile().get().absolutePath + "/outputs")
-                rename('classes', project.name + "-" + varName)
-            }
-        }
-        tasks.findByName("compile${varName.capitalize()}JavaWithJavac").finalizedBy tasks.findByName("bundle${varName.capitalize()}ClassesToCompileJar")
-
-        //将宿主的所有class，包括宿主的、和它所有依赖的类，合并起来打出一个jar来，供将来的非独立插件使用
-        variant.javaCompileProvider.configure {
-            it.doLast {
-                println "Merge Jar After Task " + name + " buildType is " + buildTypeName + ", flavorName is " + flavorName +  ", varName is " + varName
-                it.inputs.files.each { inputsFile->
-                    //println "inputs: " + inputsFile
+                project.copy {
+                    from stableIds
+                    into baselineOutputs
+                    rename { 'public_attrs.properties' }
+                    filter { String line ->
+                        (line.contains(':attr/') || line.contains('public_static_final_host')) ? line : null
+                    }
                 }
 
-                File jarFile = new File(getLayout().getBuildDirectory().getAsFile().get(), "outputs/host_classes.jar")
-                if (jarFile.exists()) {
-                    jarFile.delete()
+                project.copy {
+                    from linkTask.linkedResourcesOutputDir
+                    include '*.ap_'
+                    into baselineOutputs
+                    duplicatesStrategy = DuplicatesStrategy.WARN
+                    rename { 'resources.ap_' }
                 }
-
-                JarMerger jarMerger = new JarMerger(jarFile)
-                try {
-                    jarMerger.setFilter(new JarFilter() {
-                        public boolean checkEntry(String archivePath) throws JarFilter.ZipAbortException {
-                            if (archivePath.endsWith(".class")) {
-                                return true
-                            }
-                            return false
-                        }
-                    });
-
-                    classpath.each { jarPath ->
-                        if (jarPath.isDirectory()) {
-                            println "adding folder " + jarPath
-                            jarMerger.addFolder(jarPath);
-                        } else if (jarPath.isFile()) {
-                            println "adding jar " + jarPath
-                            jarMerger.addJar(jarPath);
-                        } else {
-                            println "not exist, ignore: " + jarPath
-                        }
-                    }
-
-                    File classes = new File(destinationDirectory.getAsFile().get().getParent(), "classes.jar");
-                    classes.delete();
-
-                    try {
-                        ZipUtil.zip(destinationDirectory.getAsFile().get().absolutePath, destinationDirectory.getAsFile().get().getParent(), "classes.jar", new ArrayList<String>())
-                    } catch(Exception e) {
-                        throw new Exception("fail to create jar for app classes ")
-                    }
-
-                    if (classes.exists()) {
-                        println "adding jar " + classes
-                        jarMerger.addJar(classes)
-                    } else {
-                        throw new Exception("Not exists : classes file path is " + classes.absolutePath)
-                    }
-
-                } finally {
-                    jarMerger.close()
-                }
-
-                println "Merge Jar Finished, Jar is at " + jarFile.absolutePath
             }
         }
 
-        if (variant.buildType.minifyEnabled) {
-            def proguardTask = project.tasks.findByName("minify${varName.capitalize()}WithR8")
-            if (proguardTask != null) {
-                proguardTask.doLast {
-                    proguardTask.outputs.files.files.each { File file->
-                        if (file.absolutePath.endsWith(proguardTask.name)) {
-                            println "file outputs=>${file.absolutePath}"
-                            copy {
-                                from file.absolutePath
-                                into("${project.buildDir}/outputs/minifyWithR8")
-                            }
-                        }
-                    }
+        def compileJarTask = tasks.named("bundle${varName.capitalize()}ClassesToCompileJar")
+        compileJarTask.configure { jarTask ->
+            def exportedJar = layout.buildDirectory.file("outputs/${project.name}-${varName}.jar")
+            jarTask.outputs.file(exportedJar)
+            jarTask.doLast {
+                project.copy {
+                    from jarTask.outputJar
+                    into exportedJar.get().asFile.parentFile
+                    rename { exportedJar.get().asFile.name }
                 }
             }
         }
+        legacyVariant.javaCompileProvider.configure { finalizedBy compileJarTask }
+
+        def minified = minifiedHostVariants[varName]
+        def attachHostAbi = minified == null ? null : fairyMinify.publishHost(varName, exported, minified)
 
         //将宿主编译产物作为基线包存档，这样可以使插件脱离宿主工程独立编译
-        task "makeHostBaseLine${varName.capitalize()}"(type: Zip, dependsOn:"assemble${varName.capitalize()}") {
+        def assembleTask = tasks.named("assemble${varName.capitalize()}")
+        def baselineVersion = android.defaultConfig.versionName
+        def barTask = tasks.register("makeHostBaseLine${varName.capitalize()}", Zip) { Zip bar ->
+            dependsOn assembleTask, compileJarTask
             archiveExtension = "bar" //Baseline Application Resource
             archiveBaseName = 'host'
-            archiveVersion = android.defaultConfig.versionName
+            archiveVersion = baselineVersion
             archiveClassifier = "${varName.capitalize()}"
-            from zipTree("${project.buildDir}/outputs/resources.ap_")
-            from("${project.buildDir}/outputs") {
-                exclude '*.ap_'
+            from zipTree(baselineOutputs.map { it.file('resources.ap_') })
+            from(baselineOutputs) {
+                exclude 'resources.ap_', 'host_classes.jar', 'host_dependencies.gradle', 'fairy-dependencies/**'
             }
-            destinationDirectory = file("${project.buildDir}/distributions/")
+            from(hostClassesFile)
+            from(exported.flatMap { it.contract }) { into 'fairy-dependencies' }
+            from(layout.buildDirectory.dir('outputs')) {
+                exclude '*.ap_', 'HostInfo.prop', 'host_classes.jar', 'host_dependencies.gradle',
+                        'generated_exported_all_resouces.properties', 'public_attrs.properties',
+                        'mapping/**', 'minifyWithR8/**', 'fairy-dependencies/**'
+            }
+            attachHostAbi?.call(bar)
+            destinationDirectory.set(layout.buildDirectory.dir('distributions'))
         }
 
-        //导出宿主最终的基线包
-        tasks.findByName("assemble${varName.capitalize()}").finalizedBy "makeHostBaseLine${varName.capitalize()}"
+        def apiIndex = exported.flatMap { it.contract.file('api.tsv') }
+        assembleTask.configure {
+            inputs.file(apiIndex)
+            doLast {
+                def coordinates = apiIndex.get().asFile.readLines('UTF-8').collect { it.replace('\t', ':') }
+                def lines = ["[Fairy] 宿主 ${varName} 向插件开放的 Maven 依赖（以宿主最终解析的版本为准）："]
+                lines.addAll(coordinates ? coordinates.collect { "  - ${it}" } : ['  当前没有向插件开放的 Maven 依赖。'])
+                if (coordinates) lines.add('[Fairy] 插件引用此宿主 BAR 后可直接使用上述依赖，无需重复声明。')
+                lines.add('[Fairy] 如需向插件开放依赖，请在宿主的 dependencies 中显式声明 api "group:artifact:version"。')
+                logger.lifecycle(lines.join('\n'))
+            }
+            finalizedBy barTask
+        }
     }
 
     if (gradle.startParameter.taskNames.find {
@@ -406,50 +408,109 @@ afterEvaluate {
     }
 }
 
-def add(Set set, ResolvedDependencyResult dependencyResult, boolean childKept) {
-    if (!(dependencyResult.getSelected().getId() instanceof DefaultProjectComponentIdentifier)) {//源码依赖的不处理
-        String displayName = dependencyResult.getSelected().getId().displayName;
-        String moduleIdentifier = dependencyResult.getSelected().getId().moduleIdentifier;
-        String group = dependencyResult.getSelected().getId().group;
-        String module = dependencyResult.getSelected().getId().module;
-        String version = dependencyResult.getSelected().getId().version;
-        if (!childKept && !fairy.shouldBeKept(moduleIdentifier)) {
-            boolean succ = set.add("    all*.exclude group: '" + group + "', module: '" + module + "' //, version: '" + version + "'")
-            if (succ) {
-                dependencyResult.getSelected().getDependencies().each() { childDependencyResult->
-                    if (childDependencyResult instanceof ResolvedDependencyResult) {
-                        add(set, childDependencyResult, childKept)
-                    }
-                }
+abstract class FairyHostDependencies extends DefaultTask {
+    @Classpath abstract ListProperty<RegularFile> getJars()
+    @Classpath abstract ListProperty<Directory> getDirs()
+    @Classpath abstract ConfigurableFileCollection getRuntimeFiles()
+    @Internal abstract SetProperty<ResolvedArtifactResult> getOrigins()
+    @Input abstract SetProperty<String> getPublicModules()
+    @OutputFile abstract RegularFileProperty getBaseline()
+    @OutputDirectory abstract DirectoryProperty getContract()
+    @Optional @OutputFile abstract RegularFileProperty getApiClasses()
+    @Optional @OutputFile abstract RegularFileProperty getOriginsIndex()
+
+    @Input List<String> getArtifactOrigins() {
+        origins.get().collect { it.id.displayName }.sort()
+    }
+
+    @TaskAction void publish() {
+        Map<String, byte[]> local = new TreeMap<>(), exported = new TreeMap<>()
+        Map<String, String> remote = new TreeMap<>()
+        boolean exportApiClasses = apiClasses.isPresent()
+        Set<String> publicGavs = publicModules.get()
+        Set<String> api = new TreeSet<>(), privateModules = new TreeSet<>()
+        def put = { Map<String, byte[]> target, String name, byte[] bytes ->
+            byte[] previous = target.putIfAbsent(name, bytes)
+            if (previous != null && !Arrays.equals(previous, bytes)) {
+                throw new GradleException("Fairy: 宿主存在多个实现不同的类 ${name}。")
             }
-        } else {
-            boolean succ = set.add("    all { resolutionStrategy.force '" + displayName + "' }")
-            if (succ) {
-                dependencyResult.getSelected().getDependencies().each() { childDependencyResult->
-                    if (childDependencyResult instanceof ResolvedDependencyResult) {
-                        add(set, childDependencyResult, true)
+        }
+        jars.get().each { FairyHostDependencies.readClasses(it.asFile) { name, bytes -> put(local, name, bytes) } }
+        dirs.get().each { FairyHostDependencies.readClasses(it.asFile) { name, bytes -> put(local, name, bytes) } }
+        origins.get().each { artifact ->
+            def id = artifact.id.componentIdentifier
+            if (id instanceof ModuleComponentIdentifier) {
+                String gav = "${id.group}:${id.module}:${id.version}"
+                boolean visible = publicGavs.contains(gav)
+                (visible ? api : privateModules).add(gav)
+                FairyHostDependencies.readClasses(artifact.file) { name, bytes ->
+                    String previous = remote.putIfAbsent(name, gav)
+                    if (previous != null && previous != gav) {
+                        throw new GradleException("Fairy: 宿主 Maven 模块 ${previous} 和 ${gav} 同时提供 ${name}。")
                     }
+                    if (exportApiClasses && visible) put(exported, name, bytes)
+                }
+            } else {
+                FairyHostDependencies.readClasses(artifact.file) { name, bytes -> put(local, name, bytes) }
+            }
+        }
+        def overlap = local.keySet().find { remote.containsKey(it) }
+        if (overlap != null) {
+            throw new GradleException("Fairy: 本地制品和宿主 Maven 模块 ${remote[overlap]} 同时提供 ${overlap}。")
+        }
+        File dir = contract.get().asFile
+        dir.mkdirs()
+        new File(dir, 'format.properties').setText('version=1\n', 'UTF-8')
+        new File(dir, 'api.tsv').setText(api.collect { it.replace(':', '\t') + '\n' }.join(), 'UTF-8')
+        new File(dir, 'non-api.tsv').setText(privateModules.collect { it.replace(':', '\t') + '\n' }.join(), 'UTF-8')
+        new File(dir, 'runtime-types.txt').setText((local.keySet() + remote.keySet()).sort().collect { it[0..-7] + '\n' }.join(), 'UTF-8')
+        FairyHostDependencies.writeJar(baseline.get().asFile, local)
+        if (exportApiClasses) FairyHostDependencies.writeJar(apiClasses.get().asFile, exported)
+        if (originsIndex.isPresent()) {
+            originsIndex.get().asFile.setText(remote.collect { entry, gav -> "${entry}\t${gav}\n" }.join(), 'UTF-8')
+        }
+    }
+
+    static boolean isClass(String name) {
+        name.endsWith('.class') && !name.startsWith('META-INF/') && name != 'module-info.class'
+    }
+
+    static void readClasses(File file, Closure accept) {
+        if (file.isDirectory()) {
+            file.eachFileRecurse { entry ->
+                String name = file.toPath().relativize(entry.toPath()).toString().replace(File.separator, '/')
+                if (entry.isFile() && isClass(name)) accept(name, entry.bytes)
+            }
+        } else if (file.isFile()) {
+            new ZipFile(file).withCloseable { zip ->
+                zip.entries().each { entry ->
+                    if (isClass(entry.name)) accept(entry.name, zip.getInputStream(entry).withCloseable { it.readAllBytes() })
                 }
             }
         }
-    } else {
-        dependencyResult.getSelected().getDependencies().each() { childDependencyResult->
-            if (childDependencyResult instanceof ResolvedDependencyResult) {
-                add(set, childDependencyResult, childKept)
+    }
+
+    static void writeJar(File file, Map<String, byte[]> classes) {
+        file.parentFile.mkdirs()
+        new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(file))).withCloseable { zip ->
+            classes.each { name, bytes ->
+                def entry = new ZipEntry(name)
+                entry.time = 0
+                zip.putNextEntry(entry)
+                zip.write(bytes)
+                zip.closeEntry()
             }
         }
     }
 }
 
-//导出主题patch
-def createThemePatch(String varName, String buildType, File patchDir) {
+def createThemePatch(File mergedResDir, String buildType, File patchDir) {
 
     def packageName = android.defaultConfig.applicationId
     if (android.buildTypes[buildType].applicationIdSuffix != null) {
         packageName = packageName + android.buildTypes[buildType].applicationIdSuffix;
     }
 
-    String mergedResDir = "${project.buildDir}/intermediates/incremental/" + varName + "/merge" + varName.capitalize() + "Resources/merged.dir/"
     FileTree allxmlFiles = fileTree(dir: mergedResDir)
     allxmlFiles.include 'values/values*.xml',
                         'values-v1*/values-v1*.xml',
@@ -695,366 +756,4 @@ public class ThemeProcessor extends DefaultHandler {
         }
     }
 
-}
-
-public class JarMerger {
-    private final byte[] buffer = new byte[8192];
-    private final File jarFile;
-    private FileOutputStream fos;
-    private JarOutputStream jarOutputStream;
-
-    private JarFilter filter;
-
-    public JarMerger(File jarFile) throws IOException {
-        this.jarFile = jarFile;
-    }
-
-    private void init() throws IOException {
-        if(this.fos == null && this.jarOutputStream == null) {
-            if(!this.jarFile.getParentFile().mkdirs() && !this.jarFile.getParentFile().exists()) {
-                throw new RuntimeException("Cannot create directory " + this.jarFile.getParentFile());
-            }
-            this.fos = new FileOutputStream(this.jarFile);
-            this.jarOutputStream = new JarOutputStream(fos);
-        }
-    }
-
-    public void setFilter(JarFilter filter) {
-        this.filter = filter;
-    }
-
-    public void addFolder(File folder) throws IOException {
-        this.init();
-
-        try {
-            this.addFolderInternal(folder, "");
-        } catch (JarFilter.ZipAbortException var3) {
-            throw new IOException(var3);
-        }
-    }
-
-    private void addFolderInternal(File folder, String path) throws IOException, JarFilter.ZipAbortException {
-        File[] files = folder.listFiles();
-        if(files != null) {
-            File[] arr$ = files;
-            int len$ = files.length;
-
-            for(int i$ = 0; i$ < len$; ++i$) {
-                File file = arr$[i$];
-                if(!file.isFile()) {
-                    if(file.isDirectory()) {
-                        this.addFolderInternal(file, path + file.getName() + "/");
-                    }
-                } else {
-                    String entryPath = path + file.getName();
-                    if(this.filter == null || this.filter.checkEntry(entryPath)) {
-                        this.jarOutputStream.putNextEntry(new JarEntry(entryPath));
-                        FileInputStream fis = null;
-                        try {
-                            fis = new FileInputStream(file);
-
-                            int count;
-                            while((count = fis.read(this.buffer)) != -1) {
-                                this.jarOutputStream.write(this.buffer, 0, count);
-                            }
-                        } finally {
-                            if (fis != null) {
-                                fis.close();
-                                fis = null;
-                            }
-                        }
-
-                        this.jarOutputStream.closeEntry();
-                    }
-                }
-            }
-        }
-
-    }
-
-    public void addJar(File file) throws IOException {
-        this.addJar(file, false);
-    }
-
-    public void addJar(File file, boolean removeEntryTimestamp) throws IOException {
-        this.init();
-
-        FileInputStream e = null;
-        ZipInputStream zis = null;
-        try {
-            e = new FileInputStream(file);
-            zis = new ZipInputStream(e);
-
-            ZipEntry entry;
-            while((entry = zis.getNextEntry()) != null) {
-                if(!entry.isDirectory()) {
-                    String name = entry.getName();
-                    if(this.filter == null || this.filter.checkEntry(name)) {
-                        JarEntry newEntry;
-                        if(entry.getMethod() == ZipEntry.STORED) {
-                            newEntry = new JarEntry(entry);
-                        } else {
-                            newEntry = new JarEntry(name);
-                        }
-
-                        if(removeEntryTimestamp) {
-                            newEntry.setTime(0L);
-                        }
-                        try {
-                            this.jarOutputStream.putNextEntry(newEntry);
-                        } catch(Exception duplicate){
-                            //类重复了，先忽略吧
-                            println "addJar putNextEntry fail(duplicate): " + name
-                            continue;
-                        }
-                        int count;
-                        while((count = zis.read(this.buffer)) != -1) {
-                            this.jarOutputStream.write(this.buffer, 0, count);
-                        }
-
-                        this.jarOutputStream.closeEntry();
-                        zis.closeEntry();
-                    }
-                }
-            }
-        } catch (JarFilter.ZipAbortException var13) {
-            throw new IOException(var13);
-        } finally {
-            if (zis != null) {
-                zis.close();
-            }
-            if (e != null) {
-                e.close();
-            }
-        }
-
-    }
-
-    public void addEntry(String path, byte[] bytes) throws IOException {
-        this.init();
-        this.jarOutputStream.putNextEntry(new JarEntry(path));
-        this.jarOutputStream.write(bytes);
-        this.jarOutputStream.closeEntry();
-    }
-
-    public void close() throws IOException {
-        if (this.jarOutputStream != null) {
-            jarOutputStream.close();
-            jarOutputStream = null;
-        }
-        if (this.fos != null) {
-            fos.close();
-            fos = null;
-        }
-
-    }
-}
-
-public interface JarFilter {
-    boolean checkEntry(String var1) throws ZipAbortException;
-
-    public static class ZipAbortException extends Exception {
-        private static final long serialVersionUID = 1L;
-
-        public ZipAbortException() {
-        }
-
-        public ZipAbortException(String format, Object... args) {
-            super(String.format(format, args));
-        }
-
-        public ZipAbortException(Throwable cause, String format, Object... args) {
-            super(String.format(format, args), cause);
-        }
-
-        public ZipAbortException(Throwable cause) {
-            super(cause);
-        }
-    }
-}
-
-public class ZipUtil {
-
-    public static List<String> unZip(String path, String savepath) throws IOException
-    {
-        def resultList = new ArrayList<String>();
-        def count = -1;
-        def index = -1;
-        def flag = false;
-        def file = null;
-        def is = null;
-        def fos = null;
-        def bos = null;
-
-        ZipFile zipFile = new ZipFile(path);
-        Enumeration<?> entries = zipFile.entries();
-
-        while(entries.hasMoreElements())
-        {
-            def buf = new byte[2048];
-            ZipEntry entry = (ZipEntry)entries.nextElement();
-
-            def filename = savepath + entry.getName();
-
-            File folder = new File(filename).getParentFile();
-            if(!folder.exists()){
-                folder.mkdirs();
-            }
-
-            if(!filename.endsWith(File.separator)){
-
-                System.out.println("解压：" + filename);
-
-                file = new File(filename);
-                file.createNewFile();
-                is = zipFile.getInputStream(entry);
-                fos = new FileOutputStream(file);
-                bos = new BufferedOutputStream(fos, 2048);
-
-                while((count = is.read(buf)) > -1)
-                {
-                    bos.write(buf, 0, count );
-                }
-
-                bos.flush();
-
-                fos.close();
-                is.close();
-
-                resultList.add(entry.getName());
-            }
-        }
-
-        zipFile.close();
-
-        return resultList
-    }
-
-    /**
-     * 递归压缩文件夹
-     * @param srcRootDir 压缩文件夹根目录的子路径
-     * @param file 当前递归压缩的文件或目录对象
-     * @param zos 压缩文件存储对象
-     * @throws Exception
-     */
-    public static zip(String srcRootDir, File file, ZipOutputStream zos, ArrayList<String> filter) throws Exception
-    {
-        if (file == null)
-        {
-            return;
-        }
-
-        //如果是文件，则直接压缩该文件
-        if (file.isFile())
-        {
-            int count, bufferLen = 1024;
-            byte[] data = new byte[bufferLen];
-
-            //获取文件相对于压缩文件夹根目录的子路径
-            String subPath = file.getAbsolutePath();
-            int index = subPath.indexOf(srcRootDir);
-            if (index != -1)
-            {
-                subPath = subPath.substring(srcRootDir.length() + File.separator.length());
-            }
-
-            if (filter.contains(subPath)) {
-                System.out.println("过滤：" + subPath)
-                return;
-            } else {
-                System.out.println("压缩：" + subPath)
-            }
-
-            ZipEntry entry = new ZipEntry(subPath);
-            zos.putNextEntry(entry);
-            BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
-            while ((count = bis.read(data, 0, bufferLen)) != -1)
-            {
-                zos.write(data, 0, count);
-            }
-            bis.close();
-            zos.closeEntry();
-        }
-        //如果是目录，则压缩整个目录
-        else
-        {
-            //压缩目录中的文件或子目录
-            File[] childFileList = file.listFiles();
-            for (int n=0; n<childFileList.length; n++)
-            {
-                childFileList[n].getAbsolutePath().indexOf(file.getAbsolutePath());
-                zip(srcRootDir, childFileList[n], zos, filter);
-            }
-        }
-    }
-
-    /**
-     * 对文件或文件目录进行压缩
-     * @param srcPath 要压缩的源文件路径。如果压缩一个文件，则为该文件的全路径；如果压缩一个目录，则为该目录的顶层目录路径
-     * @param zipPath 压缩文件保存的路径。注意：zipPath不能是srcPath路径下的子文件夹
-     * @param zipFileName 压缩文件名
-     * @throws Exception
-     */
-    public static zip(String srcPath, String zipPath, String zipFileName, ArrayList<String> filter) throws Exception
-    {
-        CheckedOutputStream cos = null;
-        ZipOutputStream zos = null;
-        try
-        {
-            File srcFile = new File(srcPath);
-
-            //判断压缩文件保存的路径是否存在，如果不存在，则创建目录
-            File zipDir = new File(zipPath);
-            if (!zipDir.exists() || !zipDir.isDirectory())
-            {
-                zipDir.mkdirs();
-            }
-
-            //创建压缩文件保存的文件对象
-            String zipFilePath = zipPath + File.separator + zipFileName;
-            File zipFile = new File(zipFilePath);
-            if (zipFile.exists())
-            {
-                ///删除已存在的目标文件
-                boolean success = zipFile.delete();
-                System.out.println("删除已存在的目标文件:" + success)
-
-            }
-
-            cos = new CheckedOutputStream(new FileOutputStream(zipFile), new CRC32());
-            zos = new ZipOutputStream(cos);
-
-            //如果只是压缩一个文件，则需要截取该文件的父目录
-            String srcRootDir = srcPath;
-            if (srcFile.isFile())
-            {
-                int index = srcPath.lastIndexOf(File.separator);
-                if (index != -1)
-                {
-                    srcRootDir = srcPath.substring(0, index);
-                }
-            }
-            //调用递归压缩方法进行目录或文件压缩
-            zip(srcRootDir, srcFile, zos, filter);
-            zos.flush();
-        }
-        catch (Exception e)
-        {
-            throw e;
-        }
-        finally
-        {
-            try
-            {
-                if (zos != null)
-                {
-                    zos.close();
-                }
-            }
-            catch (Exception e)
-            {
-                e.printStackTrace();
-            }
-        }
-    }
 }

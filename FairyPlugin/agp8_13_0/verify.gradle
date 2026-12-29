@@ -1,0 +1,503 @@
+import com.android.aapt.Resources
+import com.google.protobuf.Message
+import groovy.transform.CompileStatic
+import org.objectweb.asm.*
+
+import javax.inject.Inject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+
+buildscript {
+    def loader = project.extensions.getByName('androidComponents').class.classLoader
+    dependencies {
+        classpath project.files(['com.android.aapt.Resources', 'com.google.protobuf.Message', 'org.objectweb.asm.ClassReader'].collect {
+            new File(loader.loadClass(it).protectionDomain.codeSource.location.toURI())
+        })
+    }
+}
+
+extensions.add('fairyApkVerifier', { variant, File baseline, String baselineName ->
+    def components = extensions.getByName('androidComponents')
+    def apkArtifact = components.class.classLoader
+            .loadClass('com.android.build.api.artifact.SingleArtifact$APK').getField('INSTANCE').get(null)
+    tasks.register("verify${variant.name.capitalize()}FairyApk", FairyVerifyApk) {
+        group = 'verification'
+        description = '对照本次构建使用的宿主 BAR 验收最终非独立插件 APK。'
+        apkDirectory.set(variant.artifacts.get(apkArtifact))
+        artifactsLoader = variant.artifacts.builtArtifactsLoader
+        bar.fileValue(baseline)
+        barName.set(baselineName)
+        aapt2.set(components.sdkComponents.aapt2.flatMap { it.executable })
+        bootClasspath.from(components.sdkComponents.bootClasspath)
+    }
+})
+
+abstract class FairyVerifyApk extends DefaultTask {
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE) abstract DirectoryProperty getApkDirectory()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getBar()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getAapt2()
+    @Input abstract Property<String> getBarName()
+    @Classpath abstract ConfigurableFileCollection getBootClasspath()
+    @Internal Object artifactsLoader
+    @Inject abstract ExecOperations getExecOperations()
+
+    @TaskAction void verify() {
+        def outputs = artifactsLoader.load(apkDirectory.get())
+        if (!outputs?.elements) throw new GradleException('Fairy: 找不到最终插件 APK 的 AGP 产物清单。')
+        File work = java.nio.file.Files.createTempDirectory(temporaryDir.toPath(), 'proto-').toFile()
+        try {
+            new ZipFile(bar.get().asFile).withCloseable { baseline ->
+                def info = new Properties()
+                required(baseline, 'HostInfo.prop') { info.load(it) }
+                String host = info.getProperty('host.applicationId')
+                if (!host) throw new GradleException('Fairy: BAR 缺少宿主 applicationId。')
+                boolean minified = info.getProperty('host.minifyEnabled', 'false').toBoolean()
+                def dexCheck = FairyApkDexVerifier.readHost(baseline, minified, bootClasspath.files)
+                File hostProto = convert(bar.get().asFile, new File(work, 'host.zip'))
+                def resourcesCheck = new FairyApkResourceVerifier(baseline, hostProto, host)
+                List<String> failures = []
+                int incomplete = 0
+                outputs.elements.eachWithIndex { item, int i ->
+                    File apk = item.path.toFile()
+                    Set<String> errors = new LinkedHashSet<>()
+                    Set<String> unverified = new LinkedHashSet<>()
+                    File apkProto = convert(apk, new File(work, "plugin-${i}.zip"))
+                    def resourceCounts = resourcesCheck.check(apkProto, apk.name, errors)
+                    new ZipFile(apk).withCloseable { dexCheck.check(it, errors, unverified) }
+                    if (!minified) logger.lifecycle('[Fairy] 宿主未开启混淆：已对照宿主运行时类清单，不校验宿主完整成员 ABI。')
+                    if (unverified) {
+                        incomplete += unverified.size()
+                        logger.warn("[Fairy] ${apk.name} 有 ${unverified.size()} 项引用因继承链超出 BAR 或平台编译类路径，无法确认：\n  ${unverified.take(10).join('\n  ')}")
+                    }
+                    if (errors) {
+                        failures.add("${apk.name}：${errors.size()} 项问题\n  ${errors.take(30).join('\n  ')}" +
+                                (errors.size() > 30 ? "\n  另有 ${errors.size() - 30} 项同类问题。" : ''))
+                    } else {
+                        logger.lifecycle("[Fairy] ${apk.name} 对照 ${barName.get()}：未发现确证问题（检查 ${resourceCounts.references} 处宿主/共享资源引用，${resourceCounts.xml} 个编译 XML）。")
+                    }
+                }
+                if (failures) throw new GradleException("[Fairy] 最终插件 APK 校验失败（宿主 BAR：${barName.get()}）：\n${failures.join('\n')}")
+                if (incomplete) logger.lifecycle('[Fairy] 以上无法确认的引用不计为校验通过。')
+                logger.lifecycle('[Fairy] 仅检查静态符号和有类型的资源引用；不覆盖反射、JNI、资源动态查找或失去原名称后仍指向有效 ID 的情况。')
+            }
+        } finally {
+            work.deleteDir()
+        }
+    }
+
+    File convert(File source, File destination) {
+        execOperations.exec {
+            commandLine aapt2.get().asFile.absolutePath, 'convert', '--output-format', 'proto', '-o',
+                    destination.absolutePath, source.absolutePath
+        }
+        destination
+    }
+
+    static def required(ZipFile archive, String path, Closure read) {
+        def entry = archive.getEntry(path)
+        if (entry == null) throw new GradleException("Fairy: ${new File(archive.name).name} 缺少 ${path}，无法校验。")
+        archive.getInputStream(entry).withCloseable(read)
+    }
+}
+
+class FairyApkResourceVerifier {
+    private static final String ANDROID_NS = 'http://schemas.android.com/apk/res/android'
+    private final String hostPackage
+    private final Map<Integer, String> hostNames = [:]
+    private final Map<Integer, String> stableNames = [:]
+    private final Map<String, Integer> hostAttrIds = [:]
+
+    FairyApkResourceVerifier(ZipFile bar, File proto, String hostPackage) {
+        this.hostPackage = hostPackage
+        FairyVerifyApk.required(bar, 'generated_exported_all_resouces.properties') { input ->
+            input.eachLine('UTF-8') { line ->
+                def match = line =~ /^\s*([^\s:]+):([^\s=]+)\s*=\s*0x([0-9a-fA-F]{8})\s*$/
+                if (match.matches() && match[0][1] == hostPackage) {
+                    stableNames[(int) Long.parseLong(match[0][3], 16)] = match[0][2]
+                }
+            }
+        }
+        new ZipFile(proto).withCloseable { archive ->
+            eachEntry(readTable(archive)) { int id, String name, entry ->
+                if (id >>> 24 == 0x7f) {
+                    String stable = stableNames[id]
+                    hostNames[id] = stable ?: name
+                    if (isAttr(id) && hasName(hostNames[id])) hostAttrIds[hostNames[id]] = id
+                }
+            }
+        }
+    }
+
+    Map check(File proto, String apkName, Set<String> errors) {
+        new ZipFile(proto).withCloseable { archive ->
+            def manifest = FairyVerifyApk.required(archive, 'AndroidManifest.xml') { Resources.XmlNode.parseFrom(it) }
+            def attrs = manifest.element.attributeList
+            String target = attrs.find { it.name == 'hostApplicationId' && !it.namespaceUri }?.value
+            if (target == null) target = attrs.find { it.name == 'sharedUserId' && it.namespaceUri == ANDROID_NS }?.value
+            if (target != hostPackage) throw new GradleException("[Fairy] ${apkName} 不是依赖此 BAR 的非独立插件（Manifest：${target ?: '未声明宿主'}，BAR：${hostPackage}）。")
+            if (attrs.any { !it.namespaceUri && it.name == 'split' && it.value } ||
+                    attrs.any { it.namespaceUri == ANDROID_NS && it.name == 'isSplitRequired' &&
+                            (it.value == 'true' || (it.hasCompiledItem() && it.compiledItem.prim.booleanValue)) }) {
+                throw new GradleException('[Fairy] 暂不校验依赖其他拆分包的 APK；请使用可单独安装的 APK 输出。')
+            }
+            def table = readTable(archive)
+            Map<Integer, String> pluginNames = [:]
+            Set<String> xml = ['AndroidManifest.xml'] as Set
+            int references = 0
+            eachEntry(table) { int id, String name, entry ->
+                if (id >>> 24 != 0x7f) return
+                pluginNames[id] = name
+                if (isHostRange(id)) errors.add("资源分段：插件定义 ${name} (${hex(id)}) 占用了宿主号段。".toString())
+                if (isAttr(id) && hasName(name)) {
+                    String hostName = hostNames[id]
+                    Integer otherId = hostAttrIds[name]
+                    if (!name.startsWith('attr/')) errors.add("资源分段：${hex(id)} 的共享 attr 号段被 ${name} 占用。".toString())
+                    if (hasName(hostName) && hostName != name) errors.add("共享 attr ${hex(id)}：插件 ${name}，宿主 ${hostName}。".toString())
+                    if (otherId != null && otherId != id) errors.add("共享 ${name}：插件 ${hex(id)}，宿主 ${hex(otherId)}。".toString())
+                }
+            }
+            def checkRef = { int id, String label, String where ->
+                if (id >>> 24 != 0x7f || !(isHostRange(id) || isAttr(id))) return
+                references++
+                String expected = hostNames[id]
+                if (expected == null && isAttr(id)) expected = pluginNames[id]
+                if (expected == null) {
+                    errors.add("${where}：${hex(id)} 在 ${isAttr(id) ? '宿主与插件的共享 attr' : '宿主 BAR'} 资源表中不存在。".toString())
+                    return
+                }
+                String expectedName = label ? label.substring(label.lastIndexOf(':') + 1) : null
+                if (hasName(expectedName) && hasName(expected) && expectedName != expected) {
+                    errors.add("${where}：${label} 指向 ${hex(id)}，该 ID 对应 ${expected}。".toString())
+                }
+            }
+            eachEntry(table) { int id, String name, entry ->
+                walk(entry) { Message message ->
+                    if (message instanceof Resources.Reference) checkRef(message.id, message.name, "资源表 ${name}")
+                    if (message instanceof Resources.FileReference && message.type == Resources.FileReference.Type.PROTO_XML) xml.add(message.path)
+                }
+            }
+            xml.each { path ->
+                def node = path == 'AndroidManifest.xml' ? manifest :
+                        FairyVerifyApk.required(archive, path) { Resources.XmlNode.parseFrom(it) }
+                walk(node) { Message message ->
+                    if (message instanceof Resources.Reference) checkRef(message.id, message.name, path)
+                    if (message instanceof Resources.XmlAttribute && message.resourceId) {
+                        checkRef(message.resourceId, "attr/${message.name}", "${path} 属性 ${message.name}")
+                    }
+                }
+            }
+            [references: references, xml: xml.size()]
+        }
+    }
+
+    private static Resources.ResourceTable readTable(ZipFile archive) {
+        FairyVerifyApk.required(archive, 'resources.pb') { Resources.ResourceTable.parseFrom(it) }
+    }
+
+    private static void eachEntry(Resources.ResourceTable table, Closure consumer) {
+        table.packageList.each { pkg -> pkg.typeList.each { type -> type.entryList.each { entry ->
+            int id = (pkg.packageId.id << 24) | (type.typeId.id << 16) | entry.entryId.id
+            consumer.call(id, "${type.name}/${entry.name}".toString(), entry)
+        } } }
+    }
+
+    private static void walk(Message message, Closure consumer) {
+        consumer.call(message)
+        message.allFields.each { field, value ->
+            if (value instanceof Message) walk(value, consumer)
+            else if (field.repeated && field.javaType.name() == 'MESSAGE') value.each { walk(it, consumer) }
+        }
+    }
+
+    private static boolean isAttr(int id) { (id >>> 16) == 0x7f01 }
+    private static boolean isHostRange(int id) { (id >>> 24) == 0x7f && (id >>> 16) >= 0x7f30 }
+    private static boolean hasName(String name) {
+        name && name.contains('/') && !name.endsWith('/') && !name.endsWith('/0_resource_name_obfuscated') &&
+                !(name ==~ /.*\/public_static_final_(host|plugin)_.+/)
+    }
+    private static String hex(int id) { String.format('0x%08x', id) }
+}
+
+@CompileStatic
+class FairyApkDexVerifier {
+    final boolean minified
+    private final Collection<File> boot
+    private final Map<String, Def> host = new LinkedHashMap<>()
+    private final Set<String> runtime = new HashSet<>()
+    private final Map<String, String> mapped = new HashMap<>()
+    private final Set<String> targets = new HashSet<>()
+
+    private FairyApkDexVerifier(boolean minified, Collection<File> boot) {
+        this.minified = minified
+        this.boot = boot
+    }
+
+    static FairyApkDexVerifier readHost(ZipFile bar, boolean minified, Collection<File> bootClasspath) {
+        FairyApkDexVerifier v = new FairyApkDexVerifier(minified, bootClasspath)
+        String index = minified ? 'fairy-abi/classes.txt' : 'fairy-dependencies/runtime-types.txt'
+        ZipEntry entry = bar.getEntry(index)
+        if (entry == null) throw new GradleException("Fairy: 宿主 BAR 缺少 ${index}：${bar.name}")
+        bar.getInputStream(entry).withReader('UTF-8') { Reader reader ->
+            reader.eachLine { String line ->
+                if (!line.trim().isEmpty()) {
+                    String[] parts = line.trim().split(/\s+/)
+                    if (parts.length != (minified ? 2 : 1)) throw new GradleException("Fairy: ${index} 索引项无效：${line}")
+                    if (minified) v.mapped.put(parts[0], parts[1]); else v.runtime.add(parts[0])
+                }
+            }
+        }
+        if (minified) {
+            v.targets.addAll(v.mapped.values())
+            for (ZipEntry e : dexEntries(bar, 'minifyWithR8/')) {
+                for (Def d : readDex(bar, e).defs) {
+                    Def prev = v.host.putIfAbsent(d.name, d)
+                    if (prev != null) throw new GradleException("Fairy: 宿主 ${e.name} 与 ${prev.entry} 重复定义 L${d.name};")
+                }
+            }
+            if (v.host.isEmpty()) throw new GradleException("Fairy: 宿主 BAR 的 minifyWithR8/classes*.dex 缺少类定义：${bar.name}")
+            v.runtime.addAll(v.host.keySet())
+        }
+        return v
+    }
+
+    void check(ZipFile apk, Set<String> errors, Set<String> unverified) {
+        Map<String, Def> scope = new HashMap<>(host)
+        Map<String, Def> plugin = new HashMap<>()
+        Map<String, Dex> units = new LinkedHashMap<>()
+        for (ZipEntry e : dexEntries(apk, '')) {
+            Dex dex = readDex(apk, e)
+            if (minified) units.put(e.name, dex)
+            for (Def d : dex.defs) {
+                Def prev = plugin.putIfAbsent(d.name, d)
+                if (prev != null) errors.add("${e.name} 与 ${prev.entry} 重复定义 L${d.name};".toString())
+                if (runtime.contains(d.name)) errors.add("${e.name} 定义的 L${d.name}; 与宿主运行时重复".toString())
+            }
+        }
+        if (!minified) return
+        scope.putAll(plugin)
+        List<ZipFile> jars = new ArrayList<>()
+        try {
+            for (File file : boot) if (file.isFile()) jars.add(new ZipFile(file))
+            units.each { String entry, Dex dex ->
+                for (String desc : dex.types) {
+                    String name = objectName(desc)
+                    if (name == null || host.containsKey(name)) continue
+                    String to = mapped.get(name)
+                    if (to != null && to != name) errors.add("${entry} 仍使用宿主原类名 ${desc}，宿主映射为 L${to};".toString())
+                    else if (targets.contains(name)) errors.add("${entry} 宿主 DEX 缺少类 ${desc}".toString())
+                    // DEX 系统注解是 VM 元数据，不需要 SDK 桩或应用提供定义。
+                    else if (!(name ==~ /dalvik\/annotation\/(AnnotationDefault|EnclosingClass|EnclosingMethod|InnerClass|MemberClasses|MethodParameters|Signature|Throws)/) &&
+                            lookup(name, scope, jars) == null) unverified.add("${entry} 无法确认外部类 ${desc}".toString())
+                }
+                for (Symbol s : dex.fields) verifyMember(entry, s, false, plugin, scope, jars, errors, unverified)
+                for (Symbol s : dex.methods) verifyMember(entry, s, true, plugin, scope, jars, errors, unverified)
+            }
+        } finally {
+            for (ZipFile jar : jars) jar.close()
+        }
+    }
+
+    private void verifyMember(String entry, Symbol s, boolean method, Map<String, Def> plugin, Map<String, Def> scope,
+                              List<ZipFile> jars, Set<String> errors, Set<String> unverified) {
+        String owner = objectName(s.owner)
+        boolean array = s.owner.startsWith('[')
+        if (!array && !host.containsKey(owner) && (mapped.containsKey(owner) || targets.contains(owner))) return // 已报告类型错误
+        if (array && method && s.key == 'clone:()Ljava/lang/Object;') return
+        List<String> pending = [array ? 'java/lang/Object' : owner]
+        Set<String> seen = new HashSet<>(), unknown = new LinkedHashSet<>()
+        while (!pending.isEmpty()) {
+            String name = pending.remove(pending.size() - 1)
+            if (!seen.add(name)) continue
+            Def d = lookup(name, scope, jars)
+            if (d == null) unknown.add(name)
+            else if ((method ? d.methods : d.fields).contains(s.key)) return
+            else if (!(method && s.key.startsWith('<'))) pending.addAll(d.parents)
+        }
+        String signature = "${entry} ${s.owner}->${s.key}".toString()
+        if (!unknown.isEmpty()) unverified.add("${signature} 无法确认成员链接（缺少外部层次：${unknown.join(', ')}）".toString())
+        else if (!array && (host.containsKey(owner) || plugin.containsKey(owner))) errors.add("${signature} 缺少匹配的${method ? '方法' : '字段'}定义".toString())
+        else unverified.add("${signature} SDK 桩中无匹配成员，无法确认运行时链接".toString())
+    }
+
+    private static Def lookup(String name, Map<String, Def> scope, List<ZipFile> jars) {
+        if (scope.containsKey(name)) return scope.get(name)
+        for (ZipFile jar : jars) {
+            ZipEntry e = jar.getEntry(name + '.class')
+            if (e == null) continue
+            ClassReader reader = jar.getInputStream(e).withCloseable { InputStream input -> new ClassReader(input) }
+            Def d = new Def(name: name, entry: jar.name)
+            if (reader.superName != null) d.parents.add(reader.superName)
+            d.parents.addAll(Arrays.asList(reader.interfaces))
+            reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override FieldVisitor visitField(int access, String field, String desc, String sig, Object value) {
+                    d.fields.add(field + ':' + desc); return null
+                }
+                @Override MethodVisitor visitMethod(int access, String method, String desc, String sig, String[] exceptions) {
+                    d.methods.add(method + ':' + desc); return null
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+            scope.put(name, d)
+            return d
+        }
+        scope.put(name, null)
+        return null
+    }
+
+    private static String objectName(String desc) {
+        int i = 0
+        while (i < desc.length() && desc.charAt(i) == 91) ++i
+        return i + 2 < desc.length() && desc.charAt(i) == 76 && desc.endsWith(';') ? desc.substring(i + 1, desc.length() - 1) : null
+    }
+
+    private static List<ZipEntry> dexEntries(ZipFile zip, String prefix) {
+        List<ZipEntry> result = new ArrayList<>()
+        for (ZipEntry e : Collections.list(zip.entries())) {
+            if (e.name.startsWith(prefix) && e.name.substring(prefix.length()) ==~ /classes\d*\.dex/) result.add(e)
+        }
+        return result
+    }
+
+    private static Dex readDex(ZipFile zip, ZipEntry e) {
+        try {
+            byte[] bytes = zip.getInputStream(e).withCloseable { InputStream input -> input.readAllBytes() }
+            return new ReaderDex(bytes).parse(e.name)
+        } catch (RuntimeException | IOException failure) {
+            throw new GradleException("Fairy: 无法读取 ${zip.name}!/${e.name} 的 DEX 符号或定义", failure)
+        }
+    }
+
+    private static class Def {
+        String name, entry
+        final List<String> parents = new ArrayList<>()
+        final Set<String> fields = new HashSet<>(), methods = new HashSet<>()
+    }
+    private static class Symbol { String owner, key }
+    private static class Dex {
+        final List<String> types = new ArrayList<>()
+        final List<Symbol> fields = new ArrayList<>(), methods = new ArrayList<>()
+        final List<Def> defs = new ArrayList<>()
+    }
+
+    // 只读标准独立小端 DEX 的索引、类型列表和 class_data；不读取 code_item。
+    private static class ReaderDex {
+        private final ByteBuffer b
+        private final int dataStart, dataEnd
+        private final Dex dex = new Dex()
+        private final Map<Integer, String> strings = new HashMap<>()
+        private final List<String> protos = new ArrayList<>()
+
+        ReaderDex(byte[] bytes) {
+            b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            require(bytes.length >= 112 && new String(bytes, 0, 8, 'US-ASCII') ==~ /dex\n(035|037|038|039|040)\x00/ &&
+                    b.getInt(32) == bytes.length && b.getInt(36) == 112 && b.getInt(40) == 0x12345678)
+            dataStart = b.getInt(108)
+            int size = b.getInt(104)
+            span(dataStart, size, 1, 112, bytes.length)
+            dataEnd = dataStart + size
+            for (int h = 56, i = 0; h <= 96; h += 8, ++i) {
+                int stride = [4, 4, 12, 8, 8, 32][i]
+                span(b.getInt(h + 4), b.getInt(h), stride, 112, bytes.length)
+            }
+        }
+
+        Dex parse(String entry) {
+            for (int i = 0; i < b.getInt(64); ++i) dex.types.add(string(b.getInt(b.getInt(68) + 4 * i)))
+            for (int i = 0; i < b.getInt(72); ++i) {
+                int p = b.getInt(76) + 12 * i
+                protos.add('(' + types(b.getInt(p + 8)).join('') + ')' + dex.types.get(b.getInt(p + 4)))
+            }
+            for (int h = 80; h <= 88; h += 8) {
+                boolean method = h == 88
+                List<Symbol> symbols = method ? dex.methods : dex.fields
+                for (int i = 0; i < b.getInt(h); ++i) {
+                    int p = b.getInt(h + 4) + 8 * i, type = ushort(p + 2)
+                    String owner = dex.types.get(ushort(p))
+                    require(owner.startsWith('[') || objectName(owner) != null)
+                    symbols.add(new Symbol(owner: owner, key: string(b.getInt(p + 4)) + ':' + (method ? protos : dex.types).get(type)))
+                }
+            }
+            for (int i = 0; i < b.getInt(96); ++i) {
+                int p = b.getInt(100) + 32 * i, parent = b.getInt(p + 8), offset = b.getInt(p + 24)
+                String desc = dex.types.get(b.getInt(p))
+                Def d = new Def(name: className(desc), entry: entry)
+                if (parent != -1) d.parents.add(className(dex.types.get(parent)))
+                for (String it : types(b.getInt(p + 12))) d.parents.add(className(it))
+                if (offset != 0) {
+                    ByteBuffer data = at(offset)
+                    int[] counts = [uleb(data), uleb(data), uleb(data), uleb(data)] as int[]
+                    for (int n = 0; n < 4; ++n) {
+                        List<Symbol> symbols = n < 2 ? dex.fields : dex.methods
+                        int idx = 0
+                        require(counts[n] <= symbols.size())
+                        for (int j = 0; j < counts[n]; ++j) {
+                            int delta = uleb(data)
+                            require(delta < symbols.size() - idx && (j == 0 || delta > 0))
+                            Symbol s = symbols.get(idx += delta)
+                            require(s.owner == desc)
+                            uleb(data) // access_flags
+                            if (n >= 2) uleb(data) // code_off，跳过而不解码指令
+                            (n < 2 ? d.fields : d.methods).add(s.key)
+                        }
+                    }
+                }
+                dex.defs.add(d)
+            }
+            return dex
+        }
+
+        private String string(int i) {
+            require(i >= 0 && i < b.getInt(56))
+            String cached = strings.get(i)
+            if (cached != null) return cached
+            ByteBuffer s = at(b.getInt(b.getInt(60) + 4 * i))
+            int length = uleb(s)
+            require(length < s.remaining())
+            StringBuilder value = new StringBuilder()
+            for (int n = 0; n < length; ++n) {
+                int c = s.get() & 255
+                if (c >= 192 && c < 224) { c = ((c & 31) << 6) | continuation(s); require(c == 0 || c >= 128) }
+                else if (c >= 224 && c < 240) { c = ((c & 15) << 12) | (continuation(s) << 6) | continuation(s); require(c >= 2048) }
+                else require(c > 0 && c < 128)
+                value.append((char) c)
+            }
+            require(s.get() == 0)
+            String result = value.toString()
+            strings.put(i, result)
+            return result
+        }
+
+        private List<String> types(int p) {
+            if (p == 0) return Collections.emptyList()
+            span(p, 1, 4, dataStart, dataEnd)
+            int size = b.getInt(p)
+            span(p + 4, size, 2, dataStart, dataEnd)
+            List<String> result = new ArrayList<>(size)
+            for (int i = 0; i < size; ++i) result.add(dex.types.get(ushort(p + 4 + 2 * i)))
+            return result
+        }
+        private int ushort(int p) { b.getShort(p) & 65535 }
+        private ByteBuffer at(int p) { span(p, 1, 1, dataStart, dataEnd); b.duplicate().limit(dataEnd).position(p) }
+        private static String className(String desc) {
+            String name = objectName(desc)
+            require(desc.startsWith('L') && name != null)
+            return name
+        }
+        private static int continuation(ByteBuffer data) { int n = data.get() & 255; require((n & 192) == 128); return n & 63 }
+        private static int uleb(ByteBuffer data) {
+            int value = 0
+            for (int shift = 0; shift <= 28; shift += 7) {
+                int n = data.get() & 255
+                require(shift != 28 || n <= 7)
+                value |= (n & 127) << shift
+                if (n < 128) return value
+            }
+            throw new IllegalArgumentException('DEX ULEB128 无效')
+        }
+        private static void span(int p, int n, int stride, int start, int end) {
+            require(n >= 0 && ((n == 0 && p == 0) || (p >= start && p + (long) n * stride <= end)))
+        }
+        private static void require(boolean valid) { if (!valid) throw new IllegalArgumentException('DEX 头部、偏移或索引无效') }
+    }
+}
