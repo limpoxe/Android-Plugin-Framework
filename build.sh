@@ -13,7 +13,7 @@ run_gradle clean
 # 先导出宿主 BAR，供插件编译
 run_gradle :Samples:PluginMain:assembleF1Debug
 # 再编译基础插件
-run_gradle :Samples:PluginTesBase:assembleF1Debug
+run_gradle :Samples:PluginTestBase:assembleF1Debug
 # 再编译所有插件
 run_gradle assembleF1Debug
 # 重新打包宿主，把编译好的插件 APK 内置到宿主。

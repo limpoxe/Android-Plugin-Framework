@@ -14,6 +14,7 @@ public class  PluginTestApplication extends Application {
     public void onCreate() {
         super.onCreate();
         Log.d("PluginTestApplication onCreate, $applicationContext");
+        Log.d(KotlinHostExample.greeting());
         printProcessName();
     }
 

@@ -19,7 +19,7 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
     compileOptions {
@@ -51,21 +51,12 @@ def hostbarName = project(':Samples:PluginMain').android.defaultConfig.versionNa
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
 
-    debugCompileOnly files(project(':Samples:PluginTesBase').getBuildDir().absolutePath + '/outputs/PluginTesBase-f1Debug.jar')
-    releaseCompileOnly files(project(':Samples:PluginTesBase').getBuildDir().absolutePath + '/outputs/PluginTesBase-f1Release.jar')
+    debugCompileOnly files(project(':Samples:PluginTestBase').getBuildDir().absolutePath + '/outputs/PluginTestBase-f1Debug.jar')
+            .builtBy(':Samples:PluginTestBase:bundleF1DebugClassesToCompileJar')
+    releaseCompileOnly files(project(':Samples:PluginTestBase').getBuildDir().absolutePath + '/outputs/PluginTestBase-f1Release.jar')
+            .builtBy(':Samples:PluginTestBase:bundleF1ReleaseClassesToCompileJar')
 
     //支持使用maven坐标配置
     debugBaselinePatch files(project(':Samples:PluginMain').getBuildDir().absolutePath + "/distributions/host-${hostbarName}-F1Debug.bar")
     releaseBaselinePatch files(project(':Samples:PluginMain').getBuildDir().absolutePath + "/distributions/host-${hostbarName}-F1Release.bar")
 }
-
-//afterEvaluate {
-//    tasks.getByName("packageDebug").doLast {
-//        copy {
-//            println "复制插件" + apkPathList.get(0).absolutePath + "到宿主assets目录"
-//            from apkPathList.get(0).getParent()
-//            include project.name + '-debug.apk'
-//            into(project(':Samples:PluginMain').getProjectDir().absolutePath + '/src/main/assets/')
-//        }
-//    }
-//}

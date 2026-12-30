@@ -111,22 +111,17 @@ public class DesignActivity extends AppCompatActivity {
 
 	@Override
 	public boolean onOptionsItemSelected(MenuItem item) {
-		switch (item.getItemId()) {
-			case android.R.id.home:
-				mDrawerLayout.openDrawer(GravityCompat.START);
-				return true;
-			case R.id.menu_night_mode_system:
-				setNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM);
-				break;
-			case R.id.menu_night_mode_day:
-				setNightMode(AppCompatDelegate.MODE_NIGHT_NO);
-				break;
-			case R.id.menu_night_mode_night:
-				setNightMode(AppCompatDelegate.MODE_NIGHT_YES);
-				break;
-			case R.id.menu_night_mode_auto:
-				setNightMode(AppCompatDelegate.MODE_NIGHT_AUTO);
-				break;
+		if (item.getItemId() == android.R.id.home) {
+			mDrawerLayout.openDrawer(GravityCompat.START);
+			return true;
+		} else if (item.getItemId() == R.id.menu_night_mode_system) {
+			setNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM);
+		} else if (item.getItemId() == R.id.menu_night_mode_day) {
+			setNightMode(AppCompatDelegate.MODE_NIGHT_NO);
+		} else if (item.getItemId() == R.id.menu_night_mode_night) {
+			setNightMode(AppCompatDelegate.MODE_NIGHT_YES);
+		} else if (item.getItemId() == R.id.menu_night_mode_auto) {
+			setNightMode(AppCompatDelegate.MODE_NIGHT_AUTO);
 		}
 		return super.onOptionsItemSelected(item);
 	}

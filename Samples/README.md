@@ -12,7 +12,6 @@
 | PluginTest2 | 非独立插件工程 |
 | plugintest3 | 非独立插件工程依赖 |
 | wxsdklibrary | 非独立插件工程 测试微信分享|
-| admobdemo | 独立插件 测试google广告Sdk|     
      
 编译宿主会产生宿主apk
 

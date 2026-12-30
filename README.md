@@ -186,7 +186,7 @@ Android-Plugin-Framework是一个Android插件化框架，用于通过动态加�
   
    ./gradlew :Samples:PluginMain:assembleF1Debug
    
-   ./gradlew :Samples:PluginTesBase:assembleF1Debug
+   ./gradlew :Samples:PluginTestBase:assembleF1Debug
    
    ./gradlew assembleF1Debug
    

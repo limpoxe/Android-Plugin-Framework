@@ -48,7 +48,7 @@ android {
         release {
             versionNameSuffix '_' + getDate()
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
 
         debug {
@@ -74,14 +74,3 @@ dependencies {
     debugBaselinePatch files(project(':Samples:PluginMain').getBuildDir().absolutePath + "/distributions/host-${hostbarName}-F1Debug.bar")
     releaseBaselinePatch files(project(':Samples:PluginMain').getBuildDir().absolutePath + "/distributions/host-${hostbarName}-F1Release.bar")
 }
-
-//afterEvaluate {
-//    tasks.getByName("packageDebug").doLast {
-//        copy {
-//            println "复制插件" + apkPathList.get(0).absolutePath + "到宿主assets目录"
-//            from apkPathList.get(0).getParent()
-//            include project.name + '-debug.apk'
-//            into(project(':Samples:PluginMain').getProjectDir().absolutePath + '/src/main/assets/')
-//        }
-//    }
-//}

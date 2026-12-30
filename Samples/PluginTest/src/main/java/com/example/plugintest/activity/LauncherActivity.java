@@ -322,68 +322,48 @@ public class LauncherActivity extends BaseActivity implements View.OnClickListen
 
 	@Override
 	public void onClick(View v) {
-		switch (v.getId()) {
-			case R.id.onClickHellowrld:
-				onClickHellowrld(v);
-			case R.id.onClickShowOverlay:
-				onClickShowOverlay(v);
-				break;
-			case R.id.onClickPluginNormalFragment:
-				onClickPluginNormalFragment(v);
-				break;
-			case R.id.onClickPluginSpecFragment:
-				onClickPluginSpecFragment(v);
-				break;
-			case R.id.onClickPluginForDialogActivity:
-				onClickPluginForDialogActivity(v);
-				break;
-			case R.id.onClickPluginForOppoAndVivoActivity:
-				onClickPluginForOppoAndVivoActivity(v);
-				break;
-			case R.id.onClickPluginNotInManifestActivity:
-				onClickPluginNotInManifestActivity(v);
-				break;
-			case R.id.onClickPluginFragmentTestActivity:
-				onClickPluginFragmentTestActivity(v);
-				break;
-			case R.id.onClickPluginSingleTaskActivity:
-				onClickPluginSingleTaskActivity(v);
-				break;
-			case R.id.onClickPluginTestActivity:
-				onClickPluginTestActivity(v);
-				break;
-			case R.id.onClickPluginTestOpenPluginActivity:
-				onClickPluginTestOpenPluginActivity(v);
-				break;
-			case R.id.onClickPluginTestTabActivity:
-				onClickPluginTestTabActivity(v);
-				break;
-			case R.id.onClickPluginWebViewActivity:
-				onClickPluginWebViewActivity(v);
-				break;
-			case R.id.onClickTransparentActivity:
-				onClickTransparentActivity(v);
-				break;
-			case R.id.onClickDesignActivity:
-				onClickDesignActivity(v);
-				break;
-			case R.id.onClickPluginTestReceiver:
-				onClickPluginTestReceiver(v);
-				break;
-			case R.id.onClickPluginTestReceiver2:
-				onClickPluginTestReceiver2(v);
-				break;
-			case R.id.onClickPluginTestService:
-				onClickPluginTestService(v);
-				startActivity(new Intent(this, CustomMappingActivity.class));
-				break;
-			case R.id.onClickPluginTestService2:
-				onClickPluginTestService2(v);
-				takePicture(222);
-				break;
-			case R.id.onTestFileProvider:
-				testFileProvider();
-				break;
+		if (v.getId() == R.id.onClickHellowrld) {
+			onClickHellowrld(v);
+		} else if (v.getId() == R.id.onClickShowOverlay) {
+			onClickShowOverlay(v);
+		} else if (v.getId() == R.id.onClickPluginNormalFragment) {
+			onClickPluginNormalFragment(v);
+		} else if (v.getId() == R.id.onClickPluginSpecFragment) {
+			onClickPluginSpecFragment(v);
+		} else if (v.getId() == R.id.onClickPluginForDialogActivity) {
+			onClickPluginForDialogActivity(v);
+		} else if (v.getId() == R.id.onClickPluginForOppoAndVivoActivity) {
+			onClickPluginForOppoAndVivoActivity(v);
+		} else if (v.getId() == R.id.onClickPluginNotInManifestActivity) {
+			onClickPluginNotInManifestActivity(v);
+		} else if (v.getId() == R.id.onClickPluginFragmentTestActivity) {
+			onClickPluginFragmentTestActivity(v);
+		} else if (v.getId() == R.id.onClickPluginSingleTaskActivity) {
+			onClickPluginSingleTaskActivity(v);
+		} else if (v.getId() == R.id.onClickPluginTestActivity) {
+			onClickPluginTestActivity(v);
+		} else if (v.getId() == R.id.onClickPluginTestOpenPluginActivity) {
+			onClickPluginTestOpenPluginActivity(v);
+		} else if (v.getId() == R.id.onClickPluginTestTabActivity) {
+			onClickPluginTestTabActivity(v);
+		} else if (v.getId() == R.id.onClickPluginWebViewActivity) {
+			onClickPluginWebViewActivity(v);
+		} else if (v.getId() == R.id.onClickTransparentActivity) {
+			onClickTransparentActivity(v);
+		} else if (v.getId() == R.id.onClickDesignActivity) {
+			onClickDesignActivity(v);
+		} else if (v.getId() == R.id.onClickPluginTestReceiver) {
+			onClickPluginTestReceiver(v);
+		} else if (v.getId() == R.id.onClickPluginTestReceiver2) {
+			onClickPluginTestReceiver2(v);
+		} else if (v.getId() == R.id.onClickPluginTestService) {
+			onClickPluginTestService(v);
+			startActivity(new Intent(this, CustomMappingActivity.class));
+		} else if (v.getId() == R.id.onClickPluginTestService2) {
+			onClickPluginTestService2(v);
+			takePicture(222);
+		} else if (v.getId() == R.id.onTestFileProvider) {
+			testFileProvider();
 		}
 	}
 

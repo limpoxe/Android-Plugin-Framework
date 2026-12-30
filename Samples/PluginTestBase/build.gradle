@@ -38,23 +38,7 @@ android {
             //
         }
     }
-    
-    applicationVariants.all { variant ->
-        //复制apk到宿主目录
-//        tasks.findByName("package${variant.name.capitalize()}").doLast {
-//            outputs.previousOutputFiles.each {apk->
-//                if (apk.absolutePath.endsWith(".apk")) {
-//                    copy {
-//                        project.logger.error "复制插件" + apk.absolutePath + "到宿主assets目录"
-//                        from apk.getParent()
-//                        include project.name + '-debug.apk'
-//                        into(project(':Samples:PluginMain').getProjectDir().absolutePath + '/src/main/assets/')
-//                    }
-//                }
-//            }
-//        }
-    }
-    
+
 }
 
 def hostbarName = project(':Samples:PluginMain').android.defaultConfig.versionName

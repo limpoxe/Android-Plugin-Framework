@@ -5,6 +5,12 @@ apply from: HOST_FAIRY_SCRIPT
 
 apply from: 'vcs.gradle'
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)
+    }
+}
+
 configurations.all {
     resolutionStrategy {
         cacheChangingModulesFor(1, 'HOURS')
@@ -99,13 +105,13 @@ android {
             debuggable true
             signingConfig = signingConfigs.release
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {
             debuggable true
             signingConfig = signingConfigs.release
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
 
         //如果增加自定义的buildtype，需要所有依赖的子项目都增加相同名称的定义
@@ -154,18 +160,22 @@ dependencies {
     //支持坐标依赖
     //innerPlugin 'xxx:xxx:xxx@apk'
     innerPlugin files(project(':Samples:PluginTest').getBuildDir().absolutePath + '/outputs/apk/f1/debug/PluginTest-f1-debug.apk')
-    innerPlugin files(project(':Samples:admobdemo').getBuildDir().absolutePath + '/outputs/apk/f1/debug/admobdemo-f1-debug.apk')
     innerPlugin files(project(':Samples:baidumapsdk').getBuildDir().absolutePath + '/outputs/apk/f1/debug/baidumapsdk-f1-debug.apk')
     innerPlugin files(project(':Samples:PluginHelloWorld').getBuildDir().absolutePath + '/outputs/apk/f1/debug/PluginHelloWorld-f1-debug.apk')
-    innerPlugin files(project(':Samples:PluginTesBase').getBuildDir().absolutePath + '/outputs/apk/f1/debug/PluginTesBase-f1-debug.apk')
+    innerPlugin files(project(':Samples:PluginTestBase').getBuildDir().absolutePath + '/outputs/apk/f1/debug/PluginTestBase-f1-debug.apk')
     innerPlugin files(project(':Samples:PluginTest2').getBuildDir().absolutePath + '/outputs/apk/f1/debug/PluginTest2-f1-debug.apk')
     innerPlugin files(project(':Samples:wxsdklibrary').getBuildDir().absolutePath + '/outputs/apk/f1/debug/wxsdklibrary-f1-debug.apk')
 
     implementation project(':Samples:PluginShareLib')
 
-    implementation "com.google.android.material:material:${MATERIAL_VERSION}"
-    implementation "androidx.appcompat:appcompat:${APPCOMPAT_VERSION}"
-    implementation "androidx.fragment:fragment:1.4.1"
+    // 宿主的 Maven API 依赖由 BAR 提供给非独立插件，只进入插件编译类路径
+    api "com.google.android.material:material:${MATERIAL_VERSION}"
+    api "androidx.appcompat:appcompat:${APPCOMPAT_VERSION}"
+    api "androidx.fragment:fragment:1.4.1"
+    api "androidx.core:core:1.7.0"
+    api 'org.greenrobot:eventbus:3.2.0'
+    api "org.jetbrains.kotlin:kotlin-stdlib:${KOTLIN_PLUGIN_VERSION}"
+
     implementation "androidx.navigation:navigation-fragment:2.4.2"
     implementation "androidx.navigation:navigation-ui:2.4.2"
     implementation "androidx.recyclerview:recyclerview:1.2.1"
@@ -174,10 +184,6 @@ dependencies {
     annotationProcessor 'androidx.room:room-compiler:2.4.2'
 
     implementation 'com.tencent.bugly:crashreport:2.1.5'
-    //implementation 'com.umeng.analytics:analytics:latest.integration'
-
-    implementation 'org.greenrobot:eventbus:3.2.0'
-
 }
 
 fairy {
@@ -194,42 +200,4 @@ fairy {
     //若在发布宿主版本v2时，同时指定这个版本与宿主v1版本兼容，则插件版本v1.1, v1.2也可以在宿主版本v2上运行
     //此功能请谨慎使用，否则可能引起插件崩溃
     //compatibleWithHostVersion = "1.2.0,1.2.1"
-}
-
-afterEvaluate {
-    for (variant in android.applicationVariants) {
-        def varName = variant.name;
-        def varDirName =  variant.dirName
-        def mergeProjectDexTask = tasks.findByName("mergeProjectDex${varName.capitalize()}")
-        if (mergeProjectDexTask != null) {
-            mergeProjectDexTask.doLast {
-                mergeProjectDexTask.outputs.files.each { it1->
-                    fileTree(it1).each { it2->
-                        println 'dex::' + it2
-                    }
-                }
-            }
-        }
-        def mergeDexTask = tasks.findByName("mergeDex${varName.capitalize()}")
-        if (mergeDexTask != null) {
-            mergeDexTask.doLast {
-                mergeDexTask.outputs.files.each { it1->
-                    fileTree(it1).each { it2->
-                        println 'dex::' + it2
-                    }
-                }
-            }
-        }
-        def mergeResourceTask = tasks.findByName("merge${varName.capitalize()}Resources")
-        if (mergeResourceTask != null) {
-            mergeResourceTask.doFirst {
-                //variant.allRawAndroidResources.files.each { it1->
-                //mergeResourceTask.sourceFolderInputs.each { it1->
-                //mergeResourceTask.rawLocalResourcesProcessRes.each { it1->
-                //mergeResourceTask.sourceSetInputs.librarySourceSets.each { it1->
-                //mergeResourceTask.sourceSetInputs.resourceSourceSets.each { it1->
-                //}
-            }
-        }
-    }
 }

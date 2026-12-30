@@ -3,6 +3,12 @@ apply plugin: 'com.android.application'
 //A const defined in the top-level build.gradle file
 apply from: PLUGIN_FAIRY_SCRIPT
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)
+    }
+}
+
 android {
     compileSdkVersion COMPILE_SDK_VERSION
     buildToolsVersion BUILD_TOOLS_VERSION
@@ -76,14 +82,14 @@ android {
             debuggable true
             signingConfig = signingConfigs.release
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {
             versionNameSuffix '_' + getDate()
             debuggable true
             signingConfig = signingConfigs.release
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 
@@ -115,14 +121,10 @@ dependencies {
 
     api project(":Samples:plugintest3");
 
-    //////////////////////////////////////////////////////////////////////
-    //下面这一堆provided的配置，是因为这些包在编译宿主的时候，已经被打包到宿主的apk中。
-    //所以这里打包非独立插件的时候，要通过provided配置防止这些包被打入非独立插件。
-    //如果是独立插件，无需任何特殊配置
-    /////////////////////////////////////////////////////////////////////
-
-    debugCompileOnly files(project(':Samples:PluginTesBase').getBuildDir().absolutePath + '/outputs/PluginTesBase-f1Debug.jar')
-    releaseCompileOnly files(project(':Samples:PluginTesBase').getBuildDir().absolutePath + '/outputs/PluginTesBase-f1Release.jar')
+    debugCompileOnly files(project(':Samples:PluginTestBase').getBuildDir().absolutePath + '/outputs/PluginTestBase-f1Debug.jar')
+            .builtBy(':Samples:PluginTestBase:bundleF1DebugClassesToCompileJar')
+    releaseCompileOnly files(project(':Samples:PluginTestBase').getBuildDir().absolutePath + '/outputs/PluginTestBase-f1Release.jar')
+            .builtBy(':Samples:PluginTestBase:bundleF1ReleaseClassesToCompileJar')
 
     //支持使用maven坐标配置
     //baselinePatch 'xxx:xxx:xxx@xx'
@@ -130,15 +132,3 @@ dependencies {
     releaseBaselinePatch files(project(':Samples:PluginMain').getBuildDir().absolutePath + "/distributions/host-${hostbarName}-F1Release.bar")
 
 }
-
-
-//afterEvaluate {
-//    tasks.getByName("packageDebug").doLast {
-//        copy {
-//            println "复制插件" + apkPathList.get(0).absolutePath + "到宿主assets目录"
-//            from apkPathList.get(0).getParent()
-//            include project.name + '-debug.apk'
-//            into(project(':Samples:PluginMain').getProjectDir().absolutePath + '/src/main/assets/')
-//        }
-//    }
-//}
