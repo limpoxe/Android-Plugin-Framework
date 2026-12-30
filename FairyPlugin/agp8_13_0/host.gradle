@@ -5,6 +5,7 @@ import org.xml.sax.helpers.DefaultHandler
 import javax.xml.parsers.ParserConfigurationException
 import javax.xml.parsers.SAXParser
 import javax.xml.parsers.SAXParserFactory
+import java.security.MessageDigest
 import java.util.regex.Pattern
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -424,7 +425,7 @@ abstract class FairyHostDependencies extends DefaultTask {
     }
 
     @TaskAction void publish() {
-        Map<String, byte[]> local = new TreeMap<>(), exported = new TreeMap<>()
+        Map<String, byte[]> local = new TreeMap<>(), kotlinModules = new TreeMap<>(), exported = new TreeMap<>()
         Map<String, String> remote = new TreeMap<>()
         boolean exportApiClasses = apiClasses.isPresent()
         Set<String> publicGavs = publicModules.get()
@@ -435,8 +436,21 @@ abstract class FairyHostDependencies extends DefaultTask {
                 throw new GradleException("Fairy: 宿主存在多个实现不同的类 ${name}。")
             }
         }
-        jars.get().each { FairyHostDependencies.readClasses(it.asFile) { name, bytes -> put(local, name, bytes) } }
-        dirs.get().each { FairyHostDependencies.readClasses(it.asFile) { name, bytes -> put(local, name, bytes) } }
+        def putLocal = { File file ->
+            FairyHostDependencies.readEntries(file, { name ->
+                FairyHostDependencies.isClass(name) || (name ==~ /META-INF\/[^\/]+\.kotlin_module/)
+            }) { String name, byte[] bytes ->
+                if (FairyHostDependencies.isClass(name)) {
+                    put(local, name, bytes)
+                } else {
+                    // Kotlin reads every module index under META-INF, independently of the filename.
+                    String digest = MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+                    kotlinModules.putIfAbsent("META-INF/fairy-${digest}.kotlin_module".toString(), bytes)
+                }
+            }
+        }
+        jars.get().each { putLocal(it.asFile) }
+        dirs.get().each { putLocal(it.asFile) }
         origins.get().each { artifact ->
             def id = artifact.id.componentIdentifier
             if (id instanceof ModuleComponentIdentifier) {
@@ -451,7 +465,7 @@ abstract class FairyHostDependencies extends DefaultTask {
                     if (exportApiClasses && visible) put(exported, name, bytes)
                 }
             } else {
-                FairyHostDependencies.readClasses(artifact.file) { name, bytes -> put(local, name, bytes) }
+                putLocal(artifact.file)
             }
         }
         def overlap = local.keySet().find { remote.containsKey(it) }
@@ -464,7 +478,7 @@ abstract class FairyHostDependencies extends DefaultTask {
         new File(dir, 'api.tsv').setText(api.collect { it.replace(':', '\t') + '\n' }.join(), 'UTF-8')
         new File(dir, 'non-api.tsv').setText(privateModules.collect { it.replace(':', '\t') + '\n' }.join(), 'UTF-8')
         new File(dir, 'runtime-types.txt').setText((local.keySet() + remote.keySet()).sort().collect { it[0..-7] + '\n' }.join(), 'UTF-8')
-        FairyHostDependencies.writeJar(baseline.get().asFile, local)
+        FairyHostDependencies.writeJar(baseline.get().asFile, new TreeMap<>(local + kotlinModules))
         if (exportApiClasses) FairyHostDependencies.writeJar(apiClasses.get().asFile, exported)
         if (originsIndex.isPresent()) {
             originsIndex.get().asFile.setText(remote.collect { entry, gav -> "${entry}\t${gav}\n" }.join(), 'UTF-8')
@@ -476,15 +490,19 @@ abstract class FairyHostDependencies extends DefaultTask {
     }
 
     static void readClasses(File file, Closure accept) {
+        readEntries(file, { name -> isClass(name) }, accept)
+    }
+
+    static void readEntries(File file, Closure include, Closure accept) {
         if (file.isDirectory()) {
             file.eachFileRecurse { entry ->
                 String name = file.toPath().relativize(entry.toPath()).toString().replace(File.separator, '/')
-                if (entry.isFile() && isClass(name)) accept(name, entry.bytes)
+                if (entry.isFile() && include(name)) accept(name, entry.bytes)
             }
         } else if (file.isFile()) {
             new ZipFile(file).withCloseable { zip ->
                 zip.entries().each { entry ->
-                    if (isClass(entry.name)) accept(entry.name, zip.getInputStream(entry).withCloseable { it.readAllBytes() })
+                    if (!entry.directory && include(entry.name)) accept(entry.name, zip.getInputStream(entry).withCloseable { it.readAllBytes() })
                 }
             }
         }

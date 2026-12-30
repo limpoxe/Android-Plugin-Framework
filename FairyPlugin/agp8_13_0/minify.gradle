@@ -53,11 +53,12 @@ extensions.add('fairyMinify', [
             mapping.set(minified.mapping)
             dex.set(hostDex)
             output.set(layout.buildDirectory.dir("intermediates/fairyHostAbi/${varName}/published"))
+            linkageMapping.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${varName}/linkage/mapping.txt"))
         }
         return { Zip bar ->
             bar.from(publishAbi.flatMap { it.output }) { into 'fairy-abi' }
             bar.from(hostDex) { into 'minifyWithR8'; include '*.dex' }
-            bar.from(minified.mapping) { into "mapping/${varName}" }
+            bar.from(publishAbi.flatMap { it.linkageMapping }) { into "mapping/${varName}" }
         }
     },
     preparePlugin: { variant, File baselineDir, Properties hostInfo, Map<String, String> privateModules, Closure resolveJars ->
@@ -207,6 +208,7 @@ abstract class FairyHostAbi extends DefaultTask {
     @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getMapping()
     @InputDirectory @PathSensitive(PathSensitivity.RELATIVE) abstract DirectoryProperty getDex()
     @OutputDirectory abstract DirectoryProperty getOutput()
+    @OutputFile abstract RegularFileProperty getLinkageMapping()
 
     @TaskAction void publish() {
         def runtime = [:]
@@ -218,8 +220,13 @@ abstract class FairyHostAbi extends DefaultTask {
         }
         Map<String, String> classes = [:]
         Map<String, Map<String, String>> members = [:]
+        Map<String, Map<String, Map<Integer, List<String>>>> synthesized = [:]
+        Map<Integer, String> normalizedRows = [:]
         String owner
         List<String> pending
+        int pendingLine
+        boolean pendingSynthesized = false
+        String pendingResidual
         def flush = {
             if (pending != null && !pending[3].contains('.')) {
                 String desc = FairyHostAbi.typeDescriptor(pending[2])
@@ -227,9 +234,12 @@ abstract class FairyHostAbi extends DefaultTask {
                     desc = '(' + (pending[4] ? pending[4].split(',').collect { FairyHostAbi.typeDescriptor(it) }.join('') : '') + ')' + desc
                 }
                 members[owner][pending[3] + ':' + desc] = pending[5]
+                if (pending[4] != null && pendingSynthesized && pendingResidual != null) {
+                    synthesized[owner].computeIfAbsent(pending[3] + ':' + pendingResidual) { [:] }[pendingLine] = pending
+                }
             }
         }
-        mapping.get().asFile.eachLine('UTF-8') { line ->
+        mapping.get().asFile.eachLine('UTF-8') { String line, int lineNumber ->
             def type = line =~ /^(\S+) -> (\S+):$/
             if (type.matches()) {
                 flush()
@@ -237,6 +247,7 @@ abstract class FairyHostAbi extends DefaultTask {
                 owner = type[0][1].replace('.', '/')
                 classes[owner] = type[0][2].replace('.', '/')
                 members[owner] = [:]
+                synthesized[owner] = [:]
             } else if (owner != null) {
                 def symbol = line =~ /^\s+(?:(\d+:\d+):)?(\S+) ([^\s(:]+)(?:\(([^)]*)\)(?::\d+(?::\d+)?)?)? -> (\S+)$/
                 if (symbol.matches()) {
@@ -246,6 +257,17 @@ abstract class FairyHostAbi extends DefaultTask {
                         flush()
                     }
                     pending = row
+                    pendingLine = lineNumber
+                    pendingSynthesized = false
+                    pendingResidual = null
+                } else if (pending != null) {
+                    if (line.trim() == '# {"id":"com.android.tools.r8.synthesized"}') {
+                        pendingSynthesized = true
+                    }
+                    def residual = line =~ /^\s*# \{"id":"com\.android\.tools\.r8\.residualsignature","signature":"([^"]+)"\}$/
+                    if (residual.matches()) {
+                        pendingResidual = residual[0][1]
+                    }
                 }
             }
         }
@@ -271,10 +293,11 @@ abstract class FairyHostAbi extends DefaultTask {
                     }
                     @Override MethodVisitor visitMethod(int access, String method, String desc, String signature, String[] exceptions) {
                         if (method != '<clinit>') {
-                            FairyHostAbi.verifyMember(actual.methods, classes, nameMap, name, method, desc, access)
-                        }
-                        if (!method.startsWith('<') && (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0) {
-                            virtual.add("${name} ${method} ${desc} ${nameMap.get(method + ':' + desc, method)}".toString())
+                            String mapped = FairyHostAbi.verifyMember(actual.methods, classes, nameMap, name, method, desc, access,
+                                    synthesized.get(name, [:]), normalizedRows)
+                            if (!method.startsWith('<') && (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0) {
+                                virtual.add("${name} ${method} ${desc} ${mapped}".toString())
+                            }
                         }
                         return null
                     }
@@ -289,9 +312,20 @@ abstract class FairyHostAbi extends DefaultTask {
         new File(dir, 'virtual-methods.txt').setText(virtual.sort().join('\n') + '\n', 'UTF-8')
         java.nio.file.Files.copy(support.get().asFile.toPath(), new File(dir, 'support.jar').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         java.nio.file.Files.copy(supportModules.get().asFile.toPath(), new File(dir, 'support-modules.tsv').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        File exportedMapping = linkageMapping.get().asFile
+        exportedMapping.parentFile.mkdirs()
+        if (normalizedRows.isEmpty()) {
+            java.nio.file.Files.copy(mapping.get().asFile.toPath(), exportedMapping.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            exportedMapping.withWriter('UTF-8') { out ->
+                mapping.get().asFile.eachLine('UTF-8') { String line, int number ->
+                    out.write(normalizedRows.get(number, line) + '\n')
+                }
+            }
+        }
         File metadata = new File(dir, 'abi.properties')
         metadata.withWriter('UTF-8') { out ->
-            out.write("version=2\nclasses=${FairyHostAbi.sha256(original)}\nmapping=${FairyHostAbi.sha256(mapping.get().asFile)}\n")
+            out.write("version=2\nclasses=${FairyHostAbi.sha256(original)}\nmapping=${FairyHostAbi.sha256(exportedMapping)}\n")
             ['classes.txt', 'runtime-types.txt', 'virtual-methods.txt', 'support.jar', 'support-modules.tsv'].each { name ->
                 out.write("abi.${name}=${FairyHostAbi.sha256(new File(dir, name))}\n")
             }
@@ -320,18 +354,38 @@ abstract class FairyHostAbi extends DefaultTask {
                 .get(type, 'L' + type.replace('.', '/') + ';')
     }
 
-    private static void verifyMember(Map actual, Map classes, Map names, String owner, String name, String desc, int access) {
+    private static String verifyMember(Map actual, Map classes, Map names, String owner, String name, String desc, int access,
+                                       Map<String, Map<Integer, List<String>>> synthesized = [:], Map<Integer, String> normalizedRows = [:]) {
         if ((access & Opcodes.ACC_PRIVATE) != 0) {
-            return
+            return name
         }
-        String target = names.get(name + ':' + desc, name)
         String targetDesc = desc.replaceAll(/L([^;]+);/) { all, type -> 'L' + classes.get(type, type) + ';' }
+        String target = names[name + ':' + desc]
+        if (target == null) {
+            // Synthesized R8 rows can carry a partially renamed source descriptor that -applymapping cannot match.
+            def aliases = synthesized[name + ':' + targetDesc]
+            if (aliases) {
+                def targets = aliases.values().collect { it[5] }.toSet()
+                if (targets.size() != 1) {
+                    throw new GradleException("Fairy: 宿主 mapping 无法唯一确定合成方法 ${owner}.${name}:${desc} -> ${targets}")
+                }
+                target = targets.first()
+                String source = Type.getReturnType(desc).className + ' ' + name + '(' + Type.getArgumentTypes(desc)*.className.join(',') + ')'
+                aliases.each { number, row ->
+                    String alias = row[2] + ' ' + name + '(' + row[4] + ')'
+                    normalizedRows[number] = ((String) row[0]).replace(alias, source)
+                }
+            } else {
+                target = name
+            }
+        }
         Integer targetAccess = actual[target + ':' + targetDesc]
         int visibility = Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE
         if (targetAccess == null || (targetAccess & Opcodes.ACC_STATIC) != (access & Opcodes.ACC_STATIC) ||
                 ((targetAccess & visibility) != (access & visibility) && (targetAccess & Opcodes.ACC_PUBLIC) == 0)) {
             throw new GradleException("Fairy: 宿主 DEX 缺少兼容的成员 ${owner}.${name}:${desc} -> ${target}:${targetDesc}")
         }
+        return target
     }
 }
 
