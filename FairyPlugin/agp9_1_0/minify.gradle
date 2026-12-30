@@ -1,0 +1,861 @@
+import groovy.transform.CompileStatic
+import org.objectweb.asm.*
+
+import javax.inject.Inject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+buildscript {
+    def loader = project.extensions.getByName('androidComponents').class.classLoader
+    dependencies {
+        classpath project.files(new File(loader.loadClass('org.objectweb.asm.ClassReader').protectionDomain.codeSource.location.toURI()))
+    }
+}
+
+extensions.add('fairyMinify', [
+    prepareHost: { variant, exported, Class archiveSupport ->
+        String name = variant.name
+        def loader = androidComponents.class.classLoader
+        def scopedClasses = loader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
+        def allClassesScope = loader.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope').getField('ALL').get(null)
+        def obfuscationMapping = loader.loadClass('com.android.build.api.artifact.SingleArtifact$OBFUSCATION_MAPPING_FILE').getField('INSTANCE').get(null)
+        exported.configure {
+            apiClasses.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/api-originals.jar"))
+            originsIndex.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/remote-classes.tsv"))
+        }
+        def keep = tasks.register("keep${name.capitalize()}FairyHostAbi", FairyHostKeep) {
+            classArchiveSupport = archiveSupport
+            baseline.set(exported.flatMap { it.baseline })
+            apiClasses.set(exported.flatMap { it.apiClasses })
+            originsIndex.set(exported.flatMap { it.originsIndex })
+            rules.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/keep.pro"))
+            owned.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/owned.txt"))
+            support.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/support.jar"))
+            originals.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/originals.jar"))
+            supportModules.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${name}/support-modules.tsv"))
+        }
+        variant.artifacts.forScope(allClassesScope).use(keep).toGet(scopedClasses, { it.jars }, { it.dirs })
+        variant.proguardFiles.add(keep.flatMap { it.rules })
+        [keep: keep, mapping: variant.artifacts.get(obfuscationMapping)]
+    },
+    publishHost: { String varName, exported, minified ->
+        def hostDex = tasks.named("minify${varName.capitalize()}WithR8").flatMap { it.outputDex }
+        def publishAbi = tasks.register("verify${varName.capitalize()}FairyHostAbi", FairyHostAbi) {
+            baseline.set(exported.flatMap { it.baseline })
+            owned.set(minified.keep.flatMap { it.owned })
+            support.set(minified.keep.flatMap { it.support })
+            originals.set(minified.keep.flatMap { it.originals })
+            supportModules.set(minified.keep.flatMap { it.supportModules })
+            mapping.set(minified.mapping)
+            dex.set(hostDex)
+            output.set(layout.buildDirectory.dir("intermediates/fairyHostAbi/${varName}/published"))
+            linkageMapping.set(layout.buildDirectory.file("intermediates/fairyHostAbi/${varName}/linkage/mapping.txt"))
+        }
+        return { Zip bar ->
+            bar.from(publishAbi.flatMap { it.output }) { into 'fairy-abi' }
+            bar.from(hostDex) { into 'minifyWithR8'; include '*.dex' }
+            bar.from(publishAbi.flatMap { it.linkageMapping }) { into "mapping/${varName}" }
+        }
+    },
+    preparePlugin: { variant, File baselineDir, Properties hostInfo, Collection<String> publicModules, Map<String, String> privateModules, Closure resolveJars ->
+        String name = variant.name.capitalize()
+        def loader = androidComponents.class.classLoader
+        def classes = loader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
+        def all = loader.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope').getField('ALL').get(null)
+        def provided = loader.loadClass('com.android.build.api.artifact.impl.InternalScopedArtifacts$InternalScope').getField('COMPILE_ONLY').get(null)
+        def privateOriginals = project.files(providers.provider {
+            def index = new File(baselineDir, 'fairy-abi/support-modules.tsv')
+            if (!index.isFile()) return []
+            def coordinates = index.readLines('UTF-8').findAll { it }.collect { it.split('\t', -1)[0] }.unique()
+            if (!privateModules.values().containsAll(coordinates)) {
+                throw new GradleException("Fairy: BAR 的后端支持清单 ${index} 包含未登记在 fairy-dependencies/non-api.tsv 中的宿主私有依赖。请用同一次宿主构建重新导出 BAR，不要混用清单。")
+            }
+            resolveJars(coordinates)
+        })
+        def linkage = tasks.register("verify${name}FairyLinkage", FairyLinkageRules) {
+            baseline.set(new File(baselineDir, 'host_classes.jar'))
+            abi.set(new File(baselineDir, 'fairy-abi'))
+            hostDex.set(new File(baselineDir, 'minifyWithR8'))
+            mapping.set(new File(baselineDir, "mapping/${hostInfo.getProperty('host.varName')}/mapping.txt"))
+            // The transformed provided classpath depends on this linkage task.
+            remoteOriginals.from(resolveJars(publicModules), privateOriginals)
+            output.set(layout.buildDirectory.dir("intermediates/fairyLinkage/${variant.name}"))
+        }
+        def backendClasspath = tasks.register("prepare${name}FairyProvidedClasses", FairyProvidedLink) {
+            baseline.set(new File(baselineDir, 'host_classes.jar'))
+            owned.set(linkage.flatMap { it.output.file('classes.txt') })
+            support.set(linkage.flatMap { it.output.file('support.jar') })
+            supportIndex.set(linkage.flatMap { it.output.file('support-modules.tsv') })
+            remoteSupport.from(privateOriginals)
+        }
+        variant.artifacts.forScope(provided).use(backendClasspath).toTransform(classes, { it.jars }, { it.dirs }, { it.output })
+        boolean pluginMinified = variant.isMinifyEnabled()
+        if (pluginMinified) {
+            variant.proguardFiles.add(linkage.flatMap { it.output.file('link.pro') })
+        }
+        def binder = tasks.register("bind${name}FairyHostReferences", FairyPluginProgram) {
+            remap.set(!pluginMinified)
+            minApi.set(variant.minSdk.apiLevel)
+            abi.set(linkage.flatMap { it.output })
+            baseline.set(new File(baselineDir, 'host_classes.jar'))
+            r8Jar.set(new File(loader.loadClass('com.android.tools.r8.R8').protectionDomain.codeSource.location.toURI()))
+            boot.set(androidComponents.sdkComponents.bootClasspath)
+        }
+        variant.artifacts.forScope(provided).use(binder).toGet(classes, { it.providedJars }, { it.providedDirs })
+        variant.artifacts.forScope(all).use(binder).toTransform(classes, { it.jars }, { it.dirs }, { it.output })
+        linkage.flatMap { it.output.file('runtime-types.txt') }
+    }
+])
+
+abstract class FairyHostKeep extends DefaultTask {
+    @Classpath abstract ListProperty<RegularFile> getJars()
+    @Classpath abstract ListProperty<Directory> getDirs()
+    @Classpath abstract RegularFileProperty getBaseline()
+    @Classpath abstract RegularFileProperty getApiClasses()
+    @InputFile abstract RegularFileProperty getOriginsIndex()
+    @OutputFile abstract RegularFileProperty getRules()
+    @OutputFile abstract RegularFileProperty getOwned()
+    @OutputFile abstract RegularFileProperty getSupport()
+    @OutputFile abstract RegularFileProperty getOriginals()
+    @OutputFile abstract RegularFileProperty getSupportModules()
+
+    @Internal Class classArchiveSupport
+
+    @TaskAction void generate() {
+        Set<String> names = new TreeSet<>()
+        [baseline, apiClasses].each { source ->
+            classArchiveSupport.readClasses(source.get().asFile) { entry, bytes -> names.add(entry) }
+        }
+        Map<String, String> remote = [:]
+        originsIndex.get().asFile.eachLine('UTF-8') { line ->
+            def parts = line.split('\t')
+            remote[parts[0]] = parts[1]
+        }
+        Map<String, byte[]> program = [:]
+        jars.get().each { jar ->
+            new ZipFile(jar.asFile).withCloseable { zip ->
+                zip.entries().each { entry ->
+                    if (entry.name.endsWith('.class') && !entry.name.startsWith('META-INF/') && entry.name != 'module-info.class') {
+                        program[entry.name] = zip.getInputStream(entry).withCloseable { it.readAllBytes() }
+                    }
+                }
+            }
+        }
+        dirs.get().each { dir -> dir.asFile.eachFileRecurse { file ->
+            if (file.isFile() && file.name.endsWith('.class')) {
+                String name = dir.asFile.toPath().relativize(file.toPath()).toString().replace(File.separator, '/')
+                program[name] = file.bytes
+            }
+        } }
+        names.retainAll(program.keySet())
+        Set<String> shared = new TreeSet<>(names)
+        List<String> pending = new ArrayList<>(shared)
+        while (pending) {
+            ClassReader reader = new ClassReader(program[pending.remove(pending.size() - 1)])
+            Set<String> types = new HashSet<>(reader.interfaces.toList())
+            types.add(reader.superName)
+            reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override FieldVisitor visitField(int access, String name, String desc, String signature, Object value) {
+                    if ((access & Opcodes.ACC_PRIVATE) == 0) {
+                        FairyHostKeep.addTypes(types, desc)
+                    }
+                    return null
+                }
+                @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                    if ((access & Opcodes.ACC_PRIVATE) == 0) {
+                        FairyHostKeep.addTypes(types, desc)
+                    }
+                    return null
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+            types.each { type ->
+                if (type != null) {
+                    String entry = type + '.class'
+                    if (program.containsKey(entry) && shared.add(entry)) {
+                        pending.add(entry)
+                    }
+                }
+            }
+        }
+        File keep = rules.get().asFile
+        keep.parentFile.mkdirs()
+        keep.withWriter('UTF-8') { out -> shared.each { name ->
+            out.write("-keep,allowobfuscation class ${name[0..-7].replace('/', '.')} { *; }\n")
+        } }
+        owned.get().asFile.setText(shared.join('\n') + '\n', 'UTF-8')
+        def hidden = shared - names
+        classArchiveSupport.writeJar(originals.get().asFile, program.subMap(shared))
+        classArchiveSupport.writeJar(support.get().asFile, program.subMap(hidden.findAll { !remote.containsKey(it) }))
+        supportModules.get().asFile.setText(hidden.findAll { remote.containsKey(it) }.collect { name ->
+            "${remote[name]}\t${name}\n"
+        }.join(), 'UTF-8')
+    }
+
+    private static void addTypes(Set<String> types, String desc) {
+        def matcher = desc =~ /L([^;]+);/
+        while (matcher.find()) {
+            types.add(matcher.group(1))
+        }
+    }
+}
+
+abstract class FairyHostAbi extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getBaseline()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getOwned()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getSupport()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getSupportModules()
+    @Classpath abstract RegularFileProperty getOriginals()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getMapping()
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE) abstract DirectoryProperty getDex()
+    @OutputDirectory abstract DirectoryProperty getOutput()
+    @OutputFile abstract RegularFileProperty getLinkageMapping()
+
+    @TaskAction void publish() {
+        def runtime = [:]
+        dex.get().asFile.eachFileMatch(~/classes\d*\.dex/) { file ->
+            runtime.putAll(new FairyDexAbi(file.bytes).readClasses())
+        }
+        if (!runtime) {
+            throw new GradleException('Fairy: 宿主 R8 输出中没有从 classes*.dex 读到任何类定义。请检查宿主 R8 的 DEX 输出和保留规则，再导出 BAR。')
+        }
+        Map<String, String> classes = [:]
+        Map<String, Map<String, String>> members = [:]
+        Map<String, Map<String, Map<Integer, List<String>>>> synthesized = [:]
+        Map<Integer, String> normalizedRows = [:]
+        String owner
+        List<String> pending
+        int pendingLine
+        boolean pendingSynthesized = false
+        String pendingResidual
+        def flush = {
+            if (pending != null) {
+                String member = pending[3]
+                String simpleOwner = owner.substring(owner.lastIndexOf('/') + 1)
+                boolean qualified = member.contains('.')
+                // Newer R8 can use the current class's simple name on a synthesized outer frame.
+                if (qualified && (!pendingSynthesized || pending[4] == null || member.substring(0, member.lastIndexOf('.')) != simpleOwner)) return
+                if (qualified) member = member.substring(member.lastIndexOf('.') + 1)
+                String desc = FairyHostAbi.typeDescriptor(pending[2])
+                if (pending[4] != null) {
+                    desc = '(' + (pending[4] ? pending[4].split(',').collect { FairyHostAbi.typeDescriptor(it) }.join('') : '') + ')' + desc
+                }
+                if (!qualified) members[owner][member + ':' + desc] = pending[5]
+                if (pending[4] != null && pendingSynthesized && (pendingResidual != null || qualified)) {
+                    synthesized[owner].computeIfAbsent(member + ':' + (pendingResidual ?: desc)) { [:] }[pendingLine] = pending
+                }
+            }
+        }
+        mapping.get().asFile.eachLine('UTF-8') { String line, int lineNumber ->
+            def type = line =~ /^(\S+) -> (\S+):$/
+            if (type.matches()) {
+                flush()
+                pending = null
+                owner = type[0][1].replace('.', '/')
+                classes[owner] = type[0][2].replace('.', '/')
+                members[owner] = [:]
+                synthesized[owner] = [:]
+            } else if (owner != null) {
+                def symbol = line =~ /^\s+(?:(\d+:\d+):)?(\S+) ([^\s(:]+)(?:\(([^)]*)\)(?::\d+(?::\d+)?)?)? -> (\S+)$/
+                if (symbol.matches()) {
+                    List<String> row = symbol[0]
+                    // An inline stack shares one residual name and line range; only its outer frame declares the method.
+                    if (pending != null && (row[1] == null || row[1] != pending[1] || row[5] != pending[5])) {
+                        flush()
+                    }
+                    pending = row
+                    pendingLine = lineNumber
+                    pendingSynthesized = false
+                    pendingResidual = null
+                } else if (pending != null) {
+                    if (line.trim() == '# {"id":"com.android.tools.r8.synthesized"}') {
+                        pendingSynthesized = true
+                    }
+                    def residual = line =~ /^\s*# \{"id":"com\.android\.tools\.r8\.residualsignature","signature":"([^"]+)"\}$/
+                    if (residual.matches()) {
+                        pendingResidual = residual[0][1]
+                    }
+                }
+            }
+        }
+        flush()
+        Map<String, String> linkage = new TreeMap<>()
+        List<String> virtual = []
+        File original = baseline.get().asFile
+        new ZipFile(originals.get().asFile).withCloseable { zip ->
+            owned.get().asFile.readLines('UTF-8').findAll { it }.each { entry ->
+                def reader = zip.getInputStream(zip.getEntry(entry)).withCloseable { new ClassReader(it) }
+                String name = reader.className
+                String target = classes.get(name, name)
+                def actual = runtime[target]
+                if (actual == null || actual.superName != (reader.superName == null ? null : classes.get(reader.superName, reader.superName)) ||
+                        actual.interfaces.toSet() != reader.interfaces.collect { classes.get(it, it) }.toSet()) {
+                    throw new GradleException("Fairy: 宿主 DEX 的类型层次与基线不一致：${name} -> ${target}。预期映射后的类存在，且父类和接口与基线一致；请核对宿主 R8 mapping 和 ABI 保留规则后重新导出 BAR。")
+                }
+                Map<String, String> nameMap = members.get(name, [:])
+                reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override FieldVisitor visitField(int access, String field, String desc, String signature, Object value) {
+                        FairyHostAbi.verifyMember(actual.fields, classes, nameMap, name, field, desc, access)
+                        return null
+                    }
+                    @Override MethodVisitor visitMethod(int access, String method, String desc, String signature, String[] exceptions) {
+                        if (method != '<clinit>') {
+                            String mapped = FairyHostAbi.verifyMember(actual.methods, classes, nameMap, name, method, desc, access,
+                                    synthesized.get(name, [:]), normalizedRows, FairyHostAbi.isInterfaceDefault(reader.access, method, access))
+                            if (!method.startsWith('<') && (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0) {
+                                virtual.add("${name} ${method} ${desc} ${mapped}".toString())
+                            }
+                        }
+                        return null
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+                linkage[name] = target
+            }
+        }
+        File dir = output.get().asFile
+        dir.mkdirs()
+        new File(dir, 'classes.txt').setText(linkage.collect { from, to -> "${from} ${to}\n" }.join(), 'UTF-8')
+        new File(dir, 'runtime-types.txt').setText(runtime.keySet().sort().join('\n') + '\n', 'UTF-8')
+        new File(dir, 'virtual-methods.txt').setText(virtual.sort().join('\n') + '\n', 'UTF-8')
+        java.nio.file.Files.copy(support.get().asFile.toPath(), new File(dir, 'support.jar').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        java.nio.file.Files.copy(supportModules.get().asFile.toPath(), new File(dir, 'support-modules.tsv').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        File exportedMapping = linkageMapping.get().asFile
+        exportedMapping.parentFile.mkdirs()
+        if (normalizedRows.isEmpty()) {
+            java.nio.file.Files.copy(mapping.get().asFile.toPath(), exportedMapping.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            exportedMapping.withWriter('UTF-8') { out ->
+                mapping.get().asFile.eachLine('UTF-8') { String line, int number ->
+                    out.write(normalizedRows.get(number, line) + '\n')
+                }
+            }
+        }
+        File metadata = new File(dir, 'abi.properties')
+        metadata.withWriter('UTF-8') { out ->
+            out.write("version=2\nclasses=${FairyHostAbi.sha256(original)}\nmapping=${FairyHostAbi.sha256(exportedMapping)}\n")
+            ['classes.txt', 'runtime-types.txt', 'virtual-methods.txt', 'support.jar', 'support-modules.tsv'].each { name ->
+                out.write("abi.${name}=${FairyHostAbi.sha256(new File(dir, name))}\n")
+            }
+            dex.get().asFile.eachFileMatch(~/classes\d*\.dex/) { file ->
+                out.write("dex.${file.name}=${FairyHostAbi.sha256(file)}\n")
+            }
+        }
+    }
+
+    private static String sha256(File file) {
+        MessageDigest digest = MessageDigest.getInstance('SHA-256')
+        file.withInputStream { stream ->
+            byte[] buffer = new byte[16384]
+            for (int count; (count = stream.read(buffer)) != -1;) {
+                digest.update(buffer, 0, count)
+            }
+        }
+        digest.digest().encodeHex().toString()
+    }
+
+    private static String typeDescriptor(String type) {
+        if (type.endsWith('[]')) {
+            return '[' + typeDescriptor(type[0..-3])
+        }
+        [void: 'V', boolean: 'Z', byte: 'B', char: 'C', short: 'S', int: 'I', long: 'J', float: 'F', double: 'D']
+                .get(type, 'L' + type.replace('.', '/') + ';')
+    }
+
+    static boolean isInterfaceDefault(int ownerAccess, String name, int access) {
+        (ownerAccess & Opcodes.ACC_INTERFACE) != 0 && !name.startsWith('<') &&
+                (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0
+    }
+
+    static String mappedDescriptor(String desc, Map classes) {
+        desc.replaceAll(/L([^;]+);/) { all, type -> 'L' + classes.get(type, type) + ';' }
+    }
+
+    static void verifyDefaultMethod(String owner, String name, String desc, String targetOwner, String target,
+                                    String targetDesc, Integer targetAccess) {
+        if (targetAccess != null && (targetAccess & Opcodes.ACC_ABSTRACT) != 0) {
+            throw new GradleException("Fairy: 宿主接口默认方法 ${owner}.${name}:${desc} 在 DEX 中变为 abstract：${targetOwner}.${target}:${targetDesc}。该方法必须在宿主 DEX 中保有默认实现。" +
+                    '请使用 minSdk >= 24 或改用不依赖接口默认实现的 ABI，然后重新导出宿主 BAR。')
+        }
+    }
+
+    private static String verifyMember(Map actual, Map classes, Map names, String owner, String name, String desc, int access,
+                                       Map<String, Map<Integer, List<String>>> synthesized = [:], Map<Integer, String> normalizedRows = [:],
+                                       boolean interfaceDefault = false) {
+        if ((access & Opcodes.ACC_PRIVATE) != 0) {
+            return name
+        }
+        String targetDesc = FairyHostAbi.mappedDescriptor(desc, classes)
+        String target = names[name + ':' + desc]
+        if (target == null) {
+            // Synthesized R8 rows can carry a partially renamed source descriptor that -applymapping cannot match.
+            def aliases = synthesized[name + ':' + targetDesc] ?: synthesized[name + ':' + desc]
+            if (aliases) {
+                def targets = aliases.values().collect { it[5] }.toSet()
+                if (targets.size() != 1) {
+                    throw new GradleException("Fairy: 宿主 mapping 无法唯一确定合成方法 ${owner}.${name}:${desc}，预期只有一个目标名称，实际候选为 ${targets}。请检查 R8 合成方法映射和 ABI 保留规则。")
+                }
+                target = targets.first()
+                String source = Type.getReturnType(desc).className + ' ' + name + '(' + Type.getArgumentTypes(desc)*.className.join(',') + ')'
+                aliases.each { number, row ->
+                    String alias = row[2] + ' ' + row[3] + '(' + row[4] + ')'
+                    normalizedRows[number] = ((String) row[0]).replace(alias, source)
+                }
+            } else {
+                target = name
+            }
+        }
+        Integer targetAccess = actual[target + ':' + targetDesc]
+        int visibility = Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE
+        if (targetAccess == null || (targetAccess & Opcodes.ACC_STATIC) != (access & Opcodes.ACC_STATIC) ||
+                ((targetAccess & visibility) != (access & visibility) && (targetAccess & Opcodes.ACC_PUBLIC) == 0)) {
+            throw new GradleException("Fairy: 宿主 DEX 缺少兼容的成员 ${owner}.${name}:${desc} -> ${target}:${targetDesc}。请核对映射后的成员是否存在、静态性和可见性是否兼容，以及宿主的 R8 保留规则。")
+        }
+        if (interfaceDefault) {
+            FairyHostAbi.verifyDefaultMethod(owner, name, desc, classes.get(owner, owner), target, targetDesc, targetAccess)
+        }
+        return target
+    }
+}
+
+@CompileStatic
+class FairyDexAbi {
+    private final ByteBuffer dex
+    private final Map<Integer, String> strings = [:]
+    private final List<String> types
+
+    FairyDexAbi(byte[] bytes) {
+        dex = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        types = (0..<dex.getInt(64)).collect { int i -> stringAt(dex.getInt(dex.getInt(68) + 4 * i)) }
+    }
+
+    private String stringAt(int index) {
+        String value = strings[index]
+        if (value == null) {
+            ByteBuffer data = at(dex.getInt(dex.getInt(60) + 4 * index))
+            uleb(data)
+            int start = data.position()
+            while (data.get() != 0) {}
+            int size = data.position() - start - 1
+            byte[] encoded = new byte[size + 2]
+            encoded[0] = (byte) (size >> 8)
+            encoded[1] = (byte) size
+            System.arraycopy(dex.array(), start, encoded, 2, size)
+            value = new DataInputStream(new ByteArrayInputStream(encoded)).readUTF()
+            strings[index] = value
+        }
+        value
+    }
+
+    Map<String, Map> readClasses() {
+        Map<String, Map> result = [:]
+        for (int i = 0; i < dex.getInt(96); ++i) {
+            int item = dex.getInt(100) + 32 * i
+            String name = internalName(dex.getInt(item))
+            int parent = dex.getInt(item + 8)
+            List<String> interfaces = typeList(dex.getInt(item + 12)).collect { String t -> t.substring(1, t.length() - 1) }
+            Map<String, Integer> fields = [:], methods = [:]
+            int body = dex.getInt(item + 24)
+            if (body != 0) {
+                ByteBuffer data = at(body)
+                int statics = uleb(data), instances = uleb(data), direct = uleb(data), virtual = uleb(data)
+                readMembers(data, statics, false, fields)
+                readMembers(data, instances, false, fields)
+                readMembers(data, direct, true, methods)
+                readMembers(data, virtual, true, methods)
+            }
+            result[name] = [superName: parent == -1 ? null : internalName(parent), interfaces: interfaces, fields: fields, methods: methods]
+        }
+        result
+    }
+
+    private void readMembers(ByteBuffer data, int count, boolean method, Map<String, Integer> result) {
+        for (int i = 0, index = 0; i < count; ++i) {
+            index += uleb(data)
+            int access = uleb(data)
+            int item = dex.getInt(method ? 92 : 84) + index * 8
+            String desc
+            int type = dex.getShort(item + 2) & 0xffff
+            if (method) {
+                uleb(data)
+                int proto = dex.getInt(76) + type * 12
+                desc = '(' + typeList(dex.getInt(proto + 8)).join('') + ')' + types[dex.getInt(proto + 4)]
+            } else {
+                desc = types[type]
+            }
+            result[stringAt(dex.getInt(item + 4)) + ':' + desc] = access
+        }
+    }
+
+    private List<String> typeList(int offset) {
+        if (offset == 0) {
+            return Collections.emptyList()
+        }
+        (0..<dex.getInt(offset)).collect { int i -> types[dex.getShort(offset + 4 + i * 2) & 0xffff] }
+    }
+
+    private String internalName(int index) {
+        String type = types[index]
+        type.substring(1, type.length() - 1)
+    }
+
+    private ByteBuffer at(int offset) {
+        ByteBuffer data = dex.duplicate()
+        data.position(offset)
+        data
+    }
+
+    private static int uleb(ByteBuffer data) {
+        int value = 0
+        int bits = 0
+        int next
+        do {
+            next = data.get() & 0xff
+            value |= (next & 0x7f) << bits
+            bits += 7
+        } while ((next & 0x80) != 0)
+        value
+    }
+}
+
+//导出主题patch
+abstract class FairyLinkageRules extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getBaseline()
+    @Classpath abstract ConfigurableFileCollection getRemoteOriginals()
+    @Internal abstract DirectoryProperty getAbi()
+    @Internal abstract DirectoryProperty getHostDex()
+    @Internal abstract RegularFileProperty getMapping()
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    List<File> getAbiInputs() { [abi.get().asFile, hostDex.get().asFile, mapping.get().asFile] }
+    @OutputDirectory abstract DirectoryProperty getOutput()
+
+    @TaskAction void prepare() {
+        File directory = abi.get().asFile
+        File metadata = new File(directory, 'abi.properties')
+        if (!metadata.isFile() || !mapping.get().asFile.isFile()) {
+            throw new GradleException("Fairy: 混淆宿主 BAR 缺少 ${metadata} 或 R8 mapping，或对应路径不是普通文件。请选择完整的 BAR，或用与插件匹配的宿主脚本重新导出。")
+        }
+        Properties info = new Properties()
+        metadata.withInputStream { info.load(it) }
+        if (info.getProperty('version') != '2' || info.getProperty('classes') != FairyLinkageRules.sha256(baseline.get().asFile) ||
+                info.getProperty('mapping') != FairyLinkageRules.sha256(mapping.get().asFile)) {
+            throw new GradleException("Fairy: BAR 的 ABI 元数据 ${metadata} 未通过校验：要求 version=2 且 host_classes.jar、R8 mapping 的 SHA-256 与记录一致。请使用同一次宿主构建导出的完整 BAR。")
+        }
+        List<String> indexes = ['classes.txt', 'runtime-types.txt', 'virtual-methods.txt', 'support.jar', 'support-modules.tsv']
+        List<File> dex = hostDex.get().asFile.listFiles({ File dir, String name -> name ==~ /classes\d*\.dex/ } as FilenameFilter)?.toList() ?: []
+        if (dex.isEmpty() || dex.size() != info.stringPropertyNames().count { it.startsWith('dex.') } ||
+                dex.any { info.getProperty('dex.' + it.name) != FairyLinkageRules.sha256(it) } ||
+                indexes.any { name ->
+                    File file = new File(directory, name)
+                    !file.isFile() || info.getProperty('abi.' + name) != FairyLinkageRules.sha256(file)
+                }) {
+            throw new GradleException("Fairy: BAR 中的 DEX 或 ABI 索引与宿主构建记录 ${metadata} 不匹配。请检查 classes*.dex 和 ${indexes} 是否齐全且指纹一致，并使用同一次宿主构建导出的完整 BAR。")
+        }
+        FairyLinkageRules.verifyLegacyDefaults(directory, dex, [baseline.get().asFile, new File(directory, 'support.jar')] + remoteOriginals.files)
+        File out = output.get().asFile
+        out.mkdirs()
+        for (String name : indexes) {
+            java.nio.file.Files.copy(new File(directory, name).toPath(), new File(out, name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        java.nio.file.Files.copy(mapping.get().asFile.toPath(), new File(out, 'host.map').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        new File(out, 'link.pro').setText("# ${info.getProperty('mapping')}\n-applymapping host.map\n", 'UTF-8')
+    }
+
+    static String sha256(File file) {
+        MessageDigest digest = MessageDigest.getInstance('SHA-256')
+        file.withInputStream { stream ->
+            byte[] buffer = new byte[16384]
+            for (int count; (count = stream.read(buffer)) != -1;) {
+                digest.update(buffer, 0, count)
+            }
+        }
+        digest.digest().encodeHex().toString()
+    }
+
+    private static void verifyLegacyDefaults(File directory, List<File> dex, Collection<File> originals) {
+        Map<String, String> classes = readClassMappings(directory)
+        Map<String, Map<String, String>> virtual = [:]
+        new File(directory, 'virtual-methods.txt').eachLine('UTF-8') { line ->
+            def row = line.tokenize(' ')
+            if (row) {
+                virtual.computeIfAbsent(row[0]) { [:] }[row[1] + ':' + row[2]] = row[3]
+            }
+        }
+        def runtime = [:]
+        dex.each { file -> runtime.putAll(new FairyDexAbi(file.bytes).readClasses()) }
+        originals.each { jar ->
+            FairyLinkageRules.readJar(jar) { ClassReader reader ->
+                String owner = reader.className
+                String targetOwner = classes[owner]
+                def methods = runtime[targetOwner]?.methods
+                Map<String, String> names = virtual[owner]
+                if (!methods || !names || (reader.access & Opcodes.ACC_INTERFACE) == 0) return
+                reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                        String target = names[name + ':' + desc]
+                        if (target != null && FairyHostAbi.isInterfaceDefault(reader.access, name, access)) {
+                            String targetDesc = FairyHostAbi.mappedDescriptor(desc, classes)
+                            FairyHostAbi.verifyDefaultMethod(owner, name, desc, targetOwner, target, targetDesc,
+                                    methods[target + ':' + targetDesc])
+                        }
+                        return null
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+            }
+        }
+    }
+
+    private static Map<String, String> readClassMappings(File abi) {
+        Map<String, String> host = [:]
+        new File(abi, 'classes.txt').eachLine('UTF-8') { line ->
+            def pair = line.tokenize(' ')
+            if (pair) {
+                host[pair[0]] = pair[1]
+            }
+        }
+        host
+    }
+
+    static void validateProgram(File abi, File classes, List<File> classpath) {
+        Map<String, String> host = readClassMappings(abi)
+        Set<String> runtimeNames = new HashSet<>(new File(abi, 'runtime-types.txt').readLines('UTF-8'))
+        Map<String, Map<String, String>> virtual = [:]
+        new File(abi, 'virtual-methods.txt').eachLine('UTF-8') { line ->
+            def row = line.tokenize(' ')
+            if (row) {
+                virtual.computeIfAbsent(row[0]) { [:] }[row[1] + ':' + row[2]] = row[3] + ':' + row[2]
+            }
+        }
+        def headers = [:], program = [:]
+        def inspect = { ClassReader reader, boolean fromProgram ->
+            String name = reader.className
+            if (fromProgram && (host.containsKey(name) || runtimeNames.contains(name))) {
+                throw new GradleException("Fairy: 插件程序 JAR ${classes} 与宿主重复定义类型 ${name}。请对照 ${abi} 下的 classes.txt 和 runtime-types.txt，移除插件侧重复实现或重命名类型。")
+            }
+            headers[name] = reader.interfaces.toList() + [reader.superName]
+            if (!fromProgram && host.containsKey(name)) {
+                return
+            }
+            List<String> methods = []
+            reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override MethodVisitor visitMethod(int access, String method, String desc, String signature, String[] exceptions) {
+                    int notVirtual = Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
+                    if (!method.startsWith('<') && (fromProgram || (access & notVirtual) == 0)) {
+                        methods.add(method + ':' + desc)
+                    }
+                    return null
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+            if (fromProgram) {
+                program[name] = methods
+            } else {
+                virtual[name] = methods.collectEntries { [(it): it] }
+            }
+        }
+        classpath.each { file -> FairyLinkageRules.readJar(file) { inspect(it, false) } }
+        FairyLinkageRules.readJar(classes) { inspect(it, true) }
+        program.each { name, methods ->
+            Set<String> visited = new HashSet<>()
+            Map<String, String> originalToMapped = [:], mappedToOriginal = [:]
+            List<String> pending = new ArrayList<>(headers[name])
+            while (pending) {
+                String parent = pending.remove(pending.size() - 1)
+                if (parent != null && visited.add(parent)) {
+                    pending.addAll(headers.get(parent, []))
+                    (virtual.get(parent, [:])).each { from, to ->
+                        String fromConflict = originalToMapped.putIfAbsent(from, to)
+                        String toConflict = mappedToOriginal.putIfAbsent(to, from)
+                        if ((fromConflict != null && fromConflict != to) || (toConflict != null && toConflict != from)) {
+                            throw new GradleException("Fairy: 插件类型 ${name} 的宿主继承方法映射冲突：${parent}.${from} -> ${to}，已有正向映射 ${fromConflict}、反向映射 ${toConflict}。请核对继承关系和 ${abi} 中的虚方法映射。")
+                        }
+                    }
+                }
+            }
+            methods.each { method ->
+                String to = originalToMapped.get(method, method)
+                if (mappedToOriginal.containsKey(to) && mappedToOriginal[to] != method) {
+                    throw new GradleException("Fairy: 插件方法 ${name}.${method} 与宿主继承方法 ${mappedToOriginal[to]} 将映射为同一签名 ${to}。请调整插件方法，或用修正宿主映射后重新导出的 BAR。")
+                }
+            }
+        }
+    }
+
+    private static void readJar(File file, Closure action) {
+        new ZipFile(file).withCloseable { zip ->
+            zip.entries().each { entry ->
+                if (entry.name.endsWith('.class') && entry.name != 'module-info.class' && !entry.name.startsWith('META-INF/')) {
+                    zip.getInputStream(entry).withCloseable { stream -> action(new ClassReader(stream)) }
+                }
+            }
+        }
+    }
+}
+
+abstract class FairyProvidedLink extends DefaultTask {
+    @Classpath abstract ListProperty<RegularFile> getJars()
+    @Classpath abstract ListProperty<Directory> getDirs()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getOwned()
+    @Classpath abstract RegularFileProperty getSupport()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getSupportIndex()
+    @Classpath abstract ConfigurableFileCollection getRemoteSupport()
+    @Internal abstract RegularFileProperty getBaseline()
+    @OutputFile abstract RegularFileProperty getOutput()
+
+    @TaskAction void filter() {
+        Set<String> hostEntries = owned.get().asFile.readLines('UTF-8').findAll { it }.collect { it.tokenize(' ')[0] + '.class' } as Set
+        File original = baseline.get().asFile.canonicalFile
+        // Jetifier can materialize the file dependency under a different path.
+        def hostJars = jars.get().findAll { it.asFile.canonicalFile == original || it.asFile.name == 'jetified-host_classes.jar' }
+        if (hostJars.size() != 1) {
+            throw new GradleException("Fairy: 预期在 AGP provided classpath 中找到唯一的宿主基线 JAR ${original} 或其 Jetifier 副本 jetified-host_classes.jar，实际匹配项为 ${hostJars}。请检查宿主基线依赖是否缺失或重复。")
+        }
+        File hostJar = hostJars[0].asFile
+        File out = output.get().asFile
+        out.parentFile.mkdirs()
+        Set<String> seen = new HashSet<>()
+        new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(out))).withCloseable { zip ->
+            def add = { String name, Closure copy ->
+                if (name.endsWith('.class') && !name.startsWith('META-INF/') && name != 'module-info.class' && seen.add(name)) {
+                    def entry = new ZipEntry(name)
+                    entry.time = 0
+                    zip.putNextEntry(entry)
+                    copy(zip)
+                    zip.closeEntry()
+                }
+            }
+            (jars.get()*.asFile + [support.get().asFile]).each { jar ->
+                boolean fromHost = jar == hostJar
+                new ZipFile(jar).withCloseable { input ->
+                    input.entries().each { entry ->
+                        if (!fromHost || hostEntries.contains(entry.name)) {
+                            add(entry.name) { target -> input.getInputStream(entry).withCloseable { it.transferTo(target) } }
+                        }
+                    }
+                }
+            }
+            dirs.get().each { dir -> dir.asFile.eachFileRecurse { file ->
+                if (file.isFile()) {
+                    String name = dir.asFile.toPath().relativize(file.toPath()).toString().replace(File.separator, '/')
+                    add(name) { target -> file.withInputStream { it.transferTo(target) } }
+                }
+            } }
+            Set<String> required = supportIndex.get().asFile.readLines('UTF-8').findAll { it }
+                    .collect { it.split('\t', -1)[1] } as Set
+            remoteSupport.files.each { jar ->
+                new ZipFile(jar).withCloseable { input ->
+                    input.entries().each { entry ->
+                        if (required.remove(entry.name)) {
+                            add(entry.name) { target -> input.getInputStream(entry).withCloseable { it.transferTo(target) } }
+                        }
+                    }
+                }
+            }
+            if (required) throw new GradleException("Fairy: 插件解析到的仓库制品未提供宿主 BAR 要求的后端类型 ${required}。请核对宿主私有依赖制品是否与导出 BAR 时一致。")
+        }
+    }
+}
+
+abstract class FairyPluginProgram extends DefaultTask {
+    @Classpath abstract ListProperty<RegularFile> getJars()
+    @Classpath abstract ListProperty<Directory> getDirs()
+    @Classpath abstract ListProperty<RegularFile> getProvidedJars()
+    @Classpath abstract ListProperty<Directory> getProvidedDirs()
+    @Classpath abstract ListProperty<RegularFile> getBoot()
+    @Classpath abstract RegularFileProperty getBaseline()
+    @Classpath abstract RegularFileProperty getR8Jar()
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE) abstract DirectoryProperty getAbi()
+    @Input abstract Property<Boolean> getRemap()
+    @Input abstract Property<Integer> getMinApi()
+    @OutputFile abstract RegularFileProperty getOutput()
+    @Inject abstract ExecOperations getExecOperations()
+
+    @TaskAction void bind() {
+        if (minApi.get() < 24) {
+            throw new GradleException('Fairy: 使用混淆宿主基线时，插件 minSdk 必须至少为 24；低于 24 不支持跨 APK 接口 desugaring。请提高插件变体的 minSdk，或改用非混淆宿主 BAR。')
+        }
+        File directory = abi.get().asFile
+        File jar = output.get().asFile
+        jar.parentFile.mkdirs()
+        File program = new File(temporaryDir, 'program.jar')
+        Set<String> owned = new File(directory, 'classes.txt').readLines('UTF-8').findAll { it }
+                .collect { it.tokenize(' ')[0] + '.class' } as Set
+        new ZipFile(new File(directory, 'support.jar')).withCloseable { extra ->
+            new ZipFile(baseline.get().asFile).withCloseable { original ->
+                FairyPluginProgram.archive(program, jars.get()*.asFile, dirs.get(), { String name, byte[] bytes ->
+                    if (!owned.contains(name)) {
+                        return true
+                    }
+                    ZipFile source = extra.getEntry(name) != null ? extra : original
+                    if (source.getEntry(name) == null) {
+                        throw new GradleException("Fairy: 插件程序输入重复提供宿主 Maven 类型 ${name}，而基线 JAR 和 ABI 支持 JAR 中均无对应类可供比对。请排除插件侧实现，改用 BAR 声明的依赖。")
+                    }
+                    byte[] provided = source.getInputStream(source.getEntry(name)).withCloseable { it.readAllBytes() }
+                    if (!Arrays.equals(bytes, provided)) {
+                        throw new GradleException("Fairy: 插件与宿主同时定义了类 ${name}，但两份字节码不同。请统一依赖版本，或从插件打包输入排除重复实现。")
+                    }
+                    return false
+                })
+            }
+        }
+        List<File> classpath = providedJars.get()*.asFile
+        if (providedDirs.get()) {
+            File provided = new File(temporaryDir, 'provided.jar')
+            FairyPluginProgram.archive(provided, [], providedDirs.get(), { name, bytes -> true })
+            classpath.add(provided)
+        }
+        FairyLinkageRules.validateProgram(directory, program, classpath)
+        if (!remap.get()) {
+            java.nio.file.Files.copy(program.toPath(), jar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            return
+        }
+        File config = new File(temporaryDir, 'binding.pro')
+        config.setText('-dontshrink\n-dontoptimize\n-keep class ** { *; }\n-keepattributes *\n', 'UTF-8')
+        List<String> args = ['--classfile', '--pg-conf', config.absolutePath, '--pg-conf', new File(directory, 'link.pro').absolutePath,
+                             '--output', jar.absolutePath]
+        boot.get().each { args.addAll(['--lib', it.asFile.absolutePath]) }
+        classpath.each { args.addAll(['--classpath', it.absolutePath]) }
+        args.add(program.absolutePath)
+        execOperations.javaexec { spec ->
+            spec.classpath(r8Jar.get().asFile)
+            spec.mainClass.set('com.android.tools.r8.R8')
+            spec.args(args)
+        }.assertNormalExitValue()
+    }
+
+    private static void archive(File archive, List<File> jars, List<Directory> dirs, Closure include) {
+        Set<String> seen = new HashSet<>()
+        new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(archive))).withCloseable { zip ->
+            def add = { String name, Closure content ->
+                if (!name.endsWith('.class') || name.startsWith('META-INF/') || name == 'module-info.class') {
+                    return
+                }
+                byte[] bytes = content()
+                if (include(name, bytes)) {
+                    if (!seen.add(name)) {
+                        throw new GradleException("Fairy: 生成插件 JAR ${archive} 时发现类条目 ${name} 重复。请检查插件源码和依赖，只保留一份类定义。")
+                    }
+                    def entry = new ZipEntry(name)
+                    entry.time = 0
+                    zip.putNextEntry(entry)
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
+            }
+            jars.each { jar ->
+                new ZipFile(jar).withCloseable { input ->
+                    input.entries().each { entry ->
+                        add(entry.name) { input.getInputStream(entry).withCloseable { it.readAllBytes() } }
+                    }
+                }
+            }
+            dirs.each { dir -> dir.asFile.eachFileRecurse { File file ->
+                if (file.isFile()) {
+                    String name = dir.asFile.toPath().relativize(file.toPath()).toString().replace(File.separator, '/')
+                    add(name) { file.bytes }
+                }
+            } }
+        }
+    }
+}
