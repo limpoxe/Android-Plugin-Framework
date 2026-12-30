@@ -1,43 +1,23 @@
 #!/bin/sh
-./gradlew clean
-if (($? != 0)); then
-  echo "BUILD FAILED!"
-  exit 0
-fi
 
-# 编译前需先打开settings.gradle文件中的buildSamples开关
-# 编译主包
-./gradlew :Samples:PluginMain:assembleF1Debug
-if (($? != 0)); then
-  echo "BUILD FAILED!"
-  exit 0
-fi
+run_gradle() {
+  ./gradlew "$@" || {
+    status=$?
+    printf 'BUILD FAILED! (./gradlew %s, exit %s)\n' "$*" "$status" >&2
+    exit "$status"
+  }
+}
 
-# 编译基础插件
-./gradlew :Samples:PluginTesBase:assembleF1Debug
-if (($? != 0)); then
-  echo "BUILD FAILED!"
-  exit 0
-fi
-
-# 编译所有插件
-./gradlew assembleF1Debug
-if (($? != 0)); then
-  echo "BUILD FAILED!"
-  exit 0
-fi
-
-# 重新编译主包
-./gradlew :Samples:PluginMain:assembleF1Debug
-if (($? != 0)); then
-  echo "BUILD FAILED!"
-  exit 0
-fi
-
-./gradlew :Samples:PluginMain:installF1Debug
-if (($? != 0)); then
-  echo "BUILD FAILED!"
-  exit 0
-else
-  echo "ALL BUILD SUCCESSFUL!"
-fi
+# 编译前需先打开 settings.gradle 中的 buildSamples 开关。
+run_gradle clean
+# 先导出宿主 BAR，供插件编译
+run_gradle :Samples:PluginMain:assembleF1Debug
+# 再编译基础插件
+run_gradle :Samples:PluginTesBase:assembleF1Debug
+# 再编译所有插件
+run_gradle assembleF1Debug
+# 重新打包宿主，把编译好的插件 APK 内置到宿主。
+run_gradle :Samples:PluginMain:assembleF1Debug
+# 安装宿主
+run_gradle :Samples:PluginMain:installF1Debug
+printf 'ALL BUILD SUCCESSFUL!\n'

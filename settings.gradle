@@ -1,6 +1,6 @@
 include ':FairyPlugin'
 // 默认关掉Samples
-def buildSamples = false
+def buildSamples = true
 if (buildSamples) {
 include ':Samples:PluginShareLib'
 include ':Samples:PluginMain'
@@ -11,5 +11,4 @@ include ':Samples:PluginTest2'
 include ':Samples:plugintest3'
 include ':Samples:wxsdklibrary'
 include ':Samples:baidumapsdk'
-include ':Samples:admobdemo'
 }
