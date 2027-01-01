@@ -19,6 +19,7 @@
 -dontoptimize
 
 # 保护FairyPlugin不受混淆影响 Begin
+-keep class com.limpoxe.fairy.content.** {*;}
 -keep public class * extends android.app.Instrumentation {public *;}
 -keep public class * extends android.content.ContextWrapper {public *;}
 -keep public class com.limpoxe.support.servicemanager.ServiceManager {public *;}

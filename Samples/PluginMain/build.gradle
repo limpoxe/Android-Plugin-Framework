@@ -146,10 +146,8 @@ android {
 }
 
 dependencies {
-    //implementation('com.github.limpoxe:Android-Plugin-Framework:latest.release@aar')//通过后缀@aar来中断依赖传递
+    //implementation('com.github.limpoxe:Android-Plugin-Framework:latest.release@aar')
     implementation project(':FairyPlugin')
-    //optional
-    //compile('com.limpoxe.support:android-servicemanager:1.0.5@aar')
 
     //配置内置插件，宿主编译时会将这些插件打包到自己到assets目录下面
     //注意编译顺序：
