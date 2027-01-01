@@ -41,16 +41,20 @@ public class AndroidWidgetToast extends MethodProxy {
         @Override
         public Object beforeInvoke(Object target, Method method, Object[] args) {
             LogUtil.v("beforeInvoke", method.getName());
+            String hostPackageName = FairyGlobal.getHostApplication().getPackageName();
             Object tn = args[2];
-            //TN
-            RefInvoker.setField(tn, tn.getClass(), "mPackageName", FairyGlobal.getHostApplication().getPackageName());
-            Object mPresenter = RefInvoker.getField(tn, tn.getClass(), "mPresenter");
-            if (mPresenter != null) {
-                //ToastPresenter
-                RefInvoker.setField(mPresenter, mPresenter.getClass(), "mPackageName", FairyGlobal.getHostApplication().getPackageName());
-                Context mContext = (Context)RefInvoker.getField(mPresenter, mPresenter.getClass(), "mContext");
-                if (mContext != null) {
-                    RefInvoker.setField(mPresenter, mPresenter.getClass(), "mContext", FakeUtil.fakeContext(mContext));
+            RefInvoker.setField(tn, tn.getClass(), "mPackageName", hostPackageName);
+            Object presenter = RefInvoker.getField(tn, tn.getClass(), "mPresenter");
+            if (presenter != null) {
+                RefInvoker.setField(presenter, presenter.getClass(), "mPackageName", hostPackageName);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    // Android 14 显示时用缓存的包名覆盖 LayoutParams.packageName。
+                    RefInvoker.setField(presenter, presenter.getClass(), "mContextPackageName", hostPackageName);
+                } else {
+                    Context context = (Context) RefInvoker.getField(presenter, presenter.getClass(), "mContext");
+                    if (context != null) {
+                        RefInvoker.setField(presenter, presenter.getClass(), "mContext", FakeUtil.fakeContext(context));
+                    }
                 }
             }
             return super.beforeInvoke(target, method, args);

@@ -238,8 +238,15 @@ public class PluginIntentResolver {
         }
 	}
 
-	/* package */static void resolveActivity(Intent[] intent) {
-		// 不常用。需要时再实现此方法，
+	/* package */static void resolveActivity(Intent[] intents) {
+		if (intents == null) {
+			return;
+		}
+		for (Intent intent : intents) {
+			if (intent != null) {
+				resolveActivity(intent);
+			}
+		}
 	}
 
 	/**

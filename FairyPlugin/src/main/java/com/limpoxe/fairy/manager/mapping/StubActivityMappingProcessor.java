@@ -3,28 +3,29 @@ package com.limpoxe.fairy.manager.mapping;
 import static android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
 import static com.limpoxe.fairy.manager.mapping.PluginStubBinding.buildDefaultAction;
 
-import android.content.ContextWrapper;
+import android.app.Application;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
+import android.os.Build;
 
-import com.limpoxe.fairy.content.LoadedPlugin;
 import com.limpoxe.fairy.content.PluginActivityInfo;
 import com.limpoxe.fairy.content.PluginDescriptor;
 import com.limpoxe.fairy.core.FairyGlobal;
-import com.limpoxe.fairy.core.PluginLauncher;
+import com.limpoxe.fairy.core.PluginCreator;
 import com.limpoxe.fairy.util.LogUtil;
 import com.limpoxe.fairy.util.ResourceUtil;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class StubActivityMappingProcessor implements StubMappingProcessor {
 
@@ -42,7 +43,91 @@ public class StubActivityMappingProcessor implements StubMappingProcessor {
 
     private static boolean isPoolInited = false;
 
-    private static int sResId = -1;
+    public static void prepareTranslucentStubs(PluginDescriptor descriptor) {
+        Application host = FairyGlobal.getHostApplication();
+        prepareTranslucentStubs(descriptor, host, host.getResources(), configurationKey(host));
+    }
+
+    private static String configurationKey(Application host) {
+        return Build.FINGERPRINT + '|' + host.getApplicationInfo().sourceDir + '|'
+                + host.getResources().getConfiguration();
+    }
+
+    private static boolean needsTranslucentStub(PluginDescriptor descriptor, String activityName) {
+        Application host = FairyGlobal.getHostApplication();
+        String key = configurationKey(host);
+        Boolean cached = descriptor.requiresTranslucentStub(activityName, key);
+        if (cached == null) {
+            prepareTranslucentStubs(descriptor, host, host.getResources(), key);
+            cached = descriptor.requiresTranslucentStub(activityName, key);
+        }
+        return Boolean.TRUE.equals(cached);
+    }
+
+    private static void prepareTranslucentStubs(PluginDescriptor descriptor, Application host,
+                                                Resources hostResources, String key) {
+        HashSet<String> translucent = new HashSet<>();
+        Map<Integer, Boolean> resolvedThemes = new HashMap<>();
+        Resources resources = null;
+        try {
+            for (Map.Entry<String, PluginActivityInfo> entry : descriptor.getActivityInfos().entrySet()) {
+                PluginActivityInfo info = entry.getValue();
+                if (!String.valueOf(ActivityInfo.LAUNCH_MULTIPLE).equals(info.getLaunchMode()) || isLandscape(info)) {
+                    continue;
+                }
+                int themeId = ResourceUtil.parseResId(info.getTheme());
+                if (themeId == 0) {
+                    themeId = descriptor.getApplicationTheme();
+                }
+                if (themeId == 0) {
+                    continue;
+                }
+                if (resources == null) {
+                    resources = PluginCreator.createPluginResource(host.getApplicationInfo().sourceDir,
+                            hostResources, descriptor);
+                    if (resources == null) {
+                        return;
+                    }
+                }
+                Boolean value = resolvedThemes.get(themeId);
+                if (value == null) {
+                    value = isTranslucent(resources, themeId);
+                    resolvedThemes.put(themeId, value);
+                }
+                if (value) {
+                    translucent.add(entry.getKey());
+                }
+            }
+            if (key.equals(configurationKey(host))) {
+                descriptor.setTranslucentStubActivities(key, translucent);
+            }
+        } finally {
+            // API 30+ AssetManagers come from ResourcesManager and are not ours to close.
+            if (resources != null && Build.VERSION.SDK_INT < 30) {
+                resources.getAssets().close();
+            }
+        }
+    }
+
+    private static boolean isTranslucent(Resources resources, int themeId) {
+        try {
+            Resources.Theme theme = resources.newTheme();
+            theme.applyStyle(themeId, true);
+            TypedArray attributes = theme.obtainStyledAttributes(new int[]{android.R.attr.windowIsTranslucent});
+            try {
+                return attributes.getBoolean(0, false);
+            } finally {
+                attributes.recycle();
+            }
+        } catch (Resources.NotFoundException | UnsupportedOperationException e) {
+            LogUtil.printException("StubActivityMappingProcessor.isTranslucent", e);
+            return false;
+        }
+    }
+
+    private static boolean isLandscape(PluginActivityInfo info) {
+        return String.valueOf(SCREEN_ORIENTATION_LANDSCAPE).equals(info.getScreenOrientation());
+    }
 
     @Override
     public String bindStub(PluginDescriptor pluginDescriptor, String pluginActivityClassName) {
@@ -58,54 +143,11 @@ public class StubActivityMappingProcessor implements StubMappingProcessor {
 
         if (launchMode == ActivityInfo.LAUNCH_MULTIPLE) {
 
-            //如果是横屏
-            if (info.getScreenOrientation() != null && Integer.parseInt(info.getScreenOrientation()) == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+            if (isLandscape(info)) {
                 return standardLandspaceActivity;
             }
-
-            if (info.getTheme() != null) {
-                LoadedPlugin loadedPlugin = PluginLauncher.instance().getRunningPlugin(pluginDescriptor.getPackageName());
-                if (loadedPlugin != null) {
-                    try {
-                        if (sResId == -1) {
-                            Class r = Class.forName("com.android.internal.R$attr");
-                            Field f = r.getDeclaredField("windowIsTranslucent");
-                            f.setAccessible(true);
-                            sResId = (int)f.get(null);
-                        }
-                        int styleId = ResourceUtil.parseResId(info.getTheme());
-                        if (styleId != 0) {
-                            //maybe need cache
-                            //根据目标Activity的主题id构造一个主题对象，
-                            //并尝试从此主题中取出用于配置透明的属性：windowIsTranslucent
-                            //如果取到了，说明目标Activity是使用的透明主题
-                            //则返回透明主题的stubActivity
-                            Resources.Theme theme = loadedPlugin.pluginResource.newTheme();
-                            Resources.Theme baseTheme = ((ContextWrapper)loadedPlugin.pluginContext).getBaseContext().getTheme();
-                            if (baseTheme != null) {
-                                theme.setTo(baseTheme);
-                            }
-                            theme.applyStyle(styleId, true);
-                            TypedArray a = theme.obtainStyledAttributes(null, new int[]{sResId}, 0, 0);
-                            if (a.hasValue(0)) {
-                                bindingMapping = standardActivityTranslucentMapping;
-                            }
-                        }
-                    } catch (ClassNotFoundException e) {
-                        LogUtil.printException("StubActivityMappingProcessor.bindStub", e);
-                    } catch (IllegalAccessException e) {
-                        LogUtil.printException("StubActivityMappingProcessor.bindStub", e);
-                    } catch (NoSuchFieldException e) {
-                        LogUtil.printException("StubActivityMappingProcessor.bindStub", e);
-                    }
-                } else {
-                    LogUtil.e("插件尚未运行，无法获取pluginResource对象", pluginDescriptor.getPackageName());
-                }
-            }
-
-            if (bindingMapping == null) {
-                bindingMapping = standardActivityMapping;
-            }
+            bindingMapping = needsTranslucentStub(pluginDescriptor, pluginActivityClassName)
+                    ? standardActivityTranslucentMapping : standardActivityMapping;
 
         } else if (launchMode == ActivityInfo.LAUNCH_SINGLE_TASK) {
 

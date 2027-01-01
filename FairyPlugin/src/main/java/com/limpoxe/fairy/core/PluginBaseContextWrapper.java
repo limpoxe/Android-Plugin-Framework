@@ -36,6 +36,7 @@ import com.limpoxe.fairy.manager.PluginManagerHelper;
 import com.limpoxe.fairy.util.LogUtil;
 
 import java.util.ArrayList;
+import java.util.concurrent.Executor;
 
 /**
  * 这里不必重写StartActivity的相关方法，是因为所有从Context.startActivity发起的调用，
@@ -177,6 +178,13 @@ public class PluginBaseContextWrapper extends ContextWrapper {
 		return super.startService(service);
 	}
 
+	@TargetApi(Build.VERSION_CODES.O)
+	@Override
+	public ComponentName startForegroundService(Intent service) {
+		// Fairy 不支持插件前台服务，通用 Service Stub 未声明前台服务类型。
+		return super.startForegroundService(service);
+	}
+
 	@Override
 	public boolean stopService(Intent name) {
 		LogUtil.v(name);
@@ -189,6 +197,27 @@ public class PluginBaseContextWrapper extends ContextWrapper {
 		LogUtil.v(service);
 		PluginIntentResolver.resolveService(service);
 		return super.bindService(service, conn, flags);
+	}
+
+	@TargetApi(29)
+	@Override
+	public boolean bindService(Intent service, int flags, Executor executor, ServiceConnection conn) {
+		PluginIntentResolver.resolveService(service);
+		return super.bindService(service, flags, executor, conn);
+	}
+
+	@TargetApi(34)
+	@Override
+	public boolean bindService(Intent service, ServiceConnection conn, BindServiceFlags flags) {
+		PluginIntentResolver.resolveService(service);
+		return super.bindService(service, conn, flags);
+	}
+
+	@TargetApi(34)
+	@Override
+	public boolean bindService(Intent service, BindServiceFlags flags, Executor executor, ServiceConnection conn) {
+		PluginIntentResolver.resolveService(service);
+		return super.bindService(service, flags, executor, conn);
 	}
 
 	@Override

@@ -15,6 +15,7 @@ import android.content.res.Resources;
 import android.database.DatabaseErrorHandler;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.Build;
+import android.os.Handler;
 import android.preference.PreferenceManager;
 import android.util.ArrayMap;
 import android.view.Display;
@@ -33,8 +34,9 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
-import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * 注意：意外覆写父类方法可能会抛出LingageError
@@ -50,7 +52,7 @@ public class PluginContextTheme extends PluginBaseContextWrapper {
 	private Application mPluginApplication;
 	protected final PluginDescriptor mPluginDescriptor;
 
-	private ArrayList<BroadcastReceiver> receivers = new ArrayList<BroadcastReceiver>();
+	private final Set<BroadcastReceiver> receivers = new LinkedHashSet<>();
 
     //用于插件安装multidex
 	private boolean crackPackageManager = false;
@@ -235,31 +237,60 @@ public class PluginContextTheme extends PluginBaseContextWrapper {
 
 	@Override
 	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
-		//某些情况下switchWebViewContext会触发chrome调用NetworkChangeNotifierAutoDetect$WifiManagerDelegate.getWifiSSID
-		//第一个参数传了null
+		synchronized (receivers) {
+			return trackReceiver(receiver, super.registerReceiver(receiver, filter));
+		}
+	}
+
+	@Override
+	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int flags) {
+		synchronized (receivers) {
+			return trackReceiver(receiver, super.registerReceiver(receiver, filter, flags));
+		}
+	}
+
+	@Override
+	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter,
+			String broadcastPermission, Handler scheduler) {
+		synchronized (receivers) {
+			return trackReceiver(receiver, super.registerReceiver(receiver, filter, broadcastPermission, scheduler));
+		}
+	}
+
+	@Override
+	public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter,
+			String broadcastPermission, Handler scheduler, int flags) {
+		synchronized (receivers) {
+			return trackReceiver(receiver, super.registerReceiver(receiver, filter, broadcastPermission, scheduler, flags));
+		}
+	}
+
+	private Intent trackReceiver(BroadcastReceiver receiver, Intent stickyIntent) {
+		// A null receiver only queries for a sticky broadcast.
 		if (receiver != null) {
 			receivers.add(receiver);
 		}
-		return super.registerReceiver(receiver, filter);
+		return stickyIntent;
 	}
 
 	@Override
 	public void unregisterReceiver(BroadcastReceiver receiver) {
-		if (receivers.contains(receiver)) {
-			super.unregisterReceiver(receiver);
-			receivers.remove(receiver);
+		synchronized (receivers) {
+			if (receivers.contains(receiver)) {
+				super.unregisterReceiver(receiver);
+				receivers.remove(receiver);
+			}
 		}
 	}
 
 	public void unregisterAllReceiver() {
-		for (BroadcastReceiver br:
-			 receivers) {
-			if (br != null) {
-				LogUtil.e("unregisterReceiver", br.getClass().getName());
-				super.unregisterReceiver(br);
+		synchronized (receivers) {
+			for (BroadcastReceiver receiver : receivers) {
+				LogUtil.e("unregisterReceiver", receiver.getClass().getName());
+				super.unregisterReceiver(receiver);
 			}
+			receivers.clear();
 		}
-		receivers.clear();
 	}
 
 	@Override

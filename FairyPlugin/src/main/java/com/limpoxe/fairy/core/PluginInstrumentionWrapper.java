@@ -6,6 +6,7 @@ import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.Application;
 import android.app.Fragment;
+import android.app.IAppTask;
 import android.app.Instrumentation;
 import android.app.Service;
 import android.content.Context;
@@ -58,6 +59,12 @@ public class PluginInstrumentionWrapper extends Instrumentation {
 		this.hackInstrumentation = new HackInstrumentation(instrumentation);
 		this.real = instrumentation;
 		this.monitor = new PluginActivityMonitor();
+	}
+
+	public static PluginInstrumentionWrapper create(Instrumentation instrumentation) {
+		// The hidden method's return type is part of the override signature on ART.
+		return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+				? new AsUserFromApi28(instrumentation) : new AsUserBeforeApi28(instrumentation);
 	}
 
 	/**
@@ -532,6 +539,15 @@ public class PluginInstrumentionWrapper extends Instrumentation {
 				intent, requestCode, options);
 	}
 
+	public ActivityResult execStartActivity(Context who, IBinder contextThread, IBinder token, String target,
+			Intent intent, int requestCode, Bundle options) {
+
+		PluginIntentResolver.resolveActivity(intent);
+
+		return hackInstrumentation.execStartActivity(who, contextThread, token, target,
+				intent, requestCode, options);
+	}
+
 	public void execStartActivities(Context who, IBinder contextThread, IBinder token, Activity target,
 			Intent[] intents, Bundle options) {
 
@@ -540,12 +556,37 @@ public class PluginInstrumentionWrapper extends Instrumentation {
 		hackInstrumentation.execStartActivities(who, contextThread, token, target, intents, options);
 	}
 
-	public void execStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token, Activity target,
+	private Integer dispatchStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token, Activity target,
 			Intent[] intents, Bundle options, int userId) {
-
 		PluginIntentResolver.resolveActivity(intents);
+		return hackInstrumentation.execStartActivitiesAsUser(who, contextThread, token, target, intents, options, userId);
+	}
 
-		hackInstrumentation.execStartActivitiesAsUser(who, contextThread, token, target, intents, options, userId);
+	// The host's keep rule only matches public Instrumentation subclasses.
+	public static final class AsUserBeforeApi28 extends PluginInstrumentionWrapper {
+		private AsUserBeforeApi28(Instrumentation instrumentation) {
+			super(instrumentation);
+		}
+
+		public void execStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token, Activity target,
+				Intent[] intents, Bundle options, int userId) {
+			super.dispatchStartActivitiesAsUser(who, contextThread, token, target, intents, options, userId);
+		}
+	}
+
+	public static final class AsUserFromApi28 extends PluginInstrumentionWrapper {
+		private AsUserFromApi28(Instrumentation instrumentation) {
+			super(instrumentation);
+		}
+
+		public int execStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token, Activity target,
+				Intent[] intents, Bundle options, int userId) {
+			Integer result = super.dispatchStartActivitiesAsUser(who, contextThread, token, target, intents, options, userId);
+			if (result == null) {
+				throw new IllegalStateException("Instrumentation.execStartActivitiesAsUser did not return a result");
+			}
+			return result;
+		}
 	}
 
 	public ActivityResult execStartActivity(Context who, IBinder contextThread, IBinder token,
@@ -603,7 +644,7 @@ public class PluginInstrumentionWrapper extends Instrumentation {
 	}
 
 	public void execStartActivityFromAppTask(
-			            Context who, IBinder contextThread, Object appTask,
+			            Context who, IBinder contextThread, IAppTask appTask,
 			            Intent intent, Bundle options) {
 
 		PluginIntentResolver.resolveActivity(intent);
@@ -619,6 +660,13 @@ public class PluginInstrumentionWrapper extends Instrumentation {
         PluginIntentResolver.resolveActivity(intent);
 
         return hackInstrumentation.execStartActivityAsCaller(who, contextThread, token, target, intent, requestCode, options, ignoreTargetSecurity, userId);
+    }
+
+    public ActivityResult execStartActivityAsCaller(Context who, IBinder contextThread, IBinder token, Activity target,
+            Intent intent, int requestCode, Bundle options, IBinder permissionToken, boolean ignoreTargetSecurity, int userId) {
+        PluginIntentResolver.resolveActivity(intent);
+        return hackInstrumentation.execStartActivityAsCaller(who, contextThread, token, target, intent,
+                requestCode, options, permissionToken, ignoreTargetSecurity, userId);
     }
 
 }

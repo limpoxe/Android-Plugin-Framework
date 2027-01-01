@@ -1,9 +1,17 @@
 package com.limpoxe.fairy.core;
 
+import android.annotation.TargetApi;
 import android.app.Application;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
+import android.content.res.loader.ResourcesLoader;
+import android.content.res.loader.ResourcesProvider;
+import android.os.Build;
+import android.os.ParcelFileDescriptor;
 
 import com.limpoxe.fairy.content.LoadedPlugin;
 import com.limpoxe.fairy.content.PluginDescriptor;
@@ -65,6 +73,9 @@ public class PluginCreator {
 			String[] dependencies = pluginDescriptor.getDependencies();
 
 			try {
+				if (Build.VERSION.SDK_INT >= 30) {
+					return Api30.createPluginResource(mainApkPath, mainRes, pluginDescriptor);
+				}
 				String[] assetPaths = buildAssetPath(isStandalone, mainApkPath,
 						absolutePluginApkPath, dependencies);
 				AssetManager assetMgr = AssetManager.class.newInstance();
@@ -85,6 +96,52 @@ public class PluginCreator {
 			}
         }
 		return null;
+	}
+
+	@TargetApi(30)
+	private static final class Api30 {
+		private static String hostApkPath;
+		private static ResourcesLoader hostLoader;
+
+		static Resources createPluginResource(String mainApkPath, Resources mainRes, PluginDescriptor descriptor)
+				throws Exception {
+			String pluginPath = descriptor.getInstalledPath();
+			PackageManager pm = FairyGlobal.getHostApplication().getPackageManager();
+			PackageInfo archive = pm.getPackageArchiveInfo(pluginPath, 0);
+			if (archive == null || archive.applicationInfo == null) {
+				throw new PackageManager.NameNotFoundException(pluginPath);
+			}
+			ApplicationInfo app = archive.applicationInfo;
+			app.sourceDir = app.publicSourceDir = pluginPath;
+			Resources resources = pm.getResourcesForApplication(app);
+			AssetManager archiveAssets = resources.getAssets();
+
+			// A unique loader key keeps the wrapper's mutable configuration off cached archive assets.
+			ResourcesLoader isolation = new ResourcesLoader();
+			if (descriptor.isStandalone()) {
+				resources.addLoaders(isolation);
+			} else {
+				resources.addLoaders(isolation, getHostLoader(mainApkPath));
+			}
+			AssetManager assets = resources.getAssets();
+			if (assets == archiveAssets) {
+				throw new IllegalStateException("Plugin resources share the archive AssetManager");
+			}
+			return new PluginResourceWrapper(assets, mainRes.getDisplayMetrics(), mainRes.getConfiguration(), descriptor);
+		}
+
+		private static synchronized ResourcesLoader getHostLoader(String apkPath) throws java.io.IOException {
+			if (!apkPath.equals(hostApkPath)) {
+				ResourcesLoader loader = new ResourcesLoader();
+				try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(new File(apkPath), ParcelFileDescriptor.MODE_READ_ONLY)) {
+					loader.addProvider(ResourcesProvider.loadFromApk(fd));
+				}
+				// The same host provider can be reused without retaining any plugin resources.
+				hostApkPath = apkPath;
+				hostLoader = loader;
+			}
+			return hostLoader;
+		}
 	}
 
 	private static String[] buildAssetPath(boolean isStandalone, String app, String plugin, String[] dependencies) {

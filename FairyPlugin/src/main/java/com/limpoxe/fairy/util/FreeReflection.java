@@ -100,17 +100,20 @@ public class FreeReflection {
         byte[] bytes = Base64.decode(DEX, Base64.NO_WRAP);
         try {
             File codeCacheDir = null;
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 codeCacheDir = context.getCodeCacheDir();
             } else {
                 return false;
             }
-            File code = new File(codeCacheDir, System.currentTimeMillis() + ".dex");
+            File code = File.createTempFile("free-reflection-", ".dex", codeCacheDir);
 
-            FileOutputStream fos = new FileOutputStream(code);
-            fos.write(bytes);
-            fos.flush();
-            fos.close();
+            try (FileOutputStream fos = new FileOutputStream(code)) {
+                // Android 14 requires dynamically loaded code files to be read-only.
+                if (!code.setReadOnly()) {
+                    throw new java.io.IOException("Could not mark temporary DEX read-only: " + code);
+                }
+                fos.write(bytes);
+            }
 
             DexFile dexFile = new DexFile(code);
             Class<?> bootstrapClass = dexFile.loadClass("me.weishu.reflection.BootstrapClass", null);

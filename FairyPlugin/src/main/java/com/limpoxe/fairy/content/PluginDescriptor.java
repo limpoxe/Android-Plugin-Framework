@@ -13,8 +13,10 @@ import com.limpoxe.fairy.util.LogUtil;
 
 import java.io.File;
 import java.io.Serializable;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +107,18 @@ public class PluginDescriptor implements Serializable {
 	 * value: activity info in Manifest
 	 */
 	private HashMap<String, PluginActivityInfo> activityInfos = new HashMap<String, PluginActivityInfo>();
+
+	private volatile AbstractMap.SimpleImmutableEntry<String, HashSet<String>> translucentStubActivities;
+
+	public Boolean requiresTranslucentStub(String activityName, String configurationKey) {
+		AbstractMap.SimpleImmutableEntry<String, HashSet<String>> cached = translucentStubActivities;
+		return cached != null && configurationKey.equals(cached.getKey())
+				? cached.getValue().contains(activityName) : null;
+	}
+
+	public void setTranslucentStubActivities(String configurationKey, HashSet<String> activities) {
+		translucentStubActivities = new AbstractMap.SimpleImmutableEntry<>(configurationKey, new HashSet<>(activities));
+	}
 
 	/**
 	 * key: service class name

@@ -1,9 +1,12 @@
 package com.limpoxe.fairy.core;
 
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.Application;
 import android.app.Instrumentation;
 import android.app.Service;
+import android.content.AttributionSource;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -157,8 +160,13 @@ public class PluginInjector {
 
 		PluginContainer container = null;
 		boolean isStubActivity = false;
+		Context activityBase = activity.getBaseContext();
 
 		if (ProcessUtil.isPluginProcess()) {
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && activity.isChild()) {
+				activityBase = HostAttributionContext.wrapIfNeeded(activityBase);
+			}
+
 			// 如果是打开插件中的activity,
 			Intent intent = activity.getIntent();
 			isStubActivity = PluginManagerProviderClient.isStub(intent.getComponent().getClassName());
@@ -189,7 +197,7 @@ public class PluginInjector {
 					throw new PluginNotInitError("插件尚未初始化 " + pluginDescriptor.getPackageName() + " " + plugin);
 				}
 
-				pluginContext = PluginCreator.createNewPluginComponentContext(plugin.pluginContext, activity.getBaseContext(), 0);
+				pluginContext = PluginCreator.createNewPluginComponentContext(plugin.pluginContext, activityBase, 0);
 
 				//获取插件Application对象
 				Application pluginApp = plugin.pluginApplication;
@@ -214,7 +222,7 @@ public class PluginInjector {
 					if (plugin == null) {
 						throw new PluginNotInitError("启动插件失败 " + pluginDescriptor.getPackageName());
 					}
-					pluginContext = PluginCreator.createNewPluginComponentContext(plugin.pluginContext, activity.getBaseContext(), 0);
+					pluginContext = PluginCreator.createNewPluginComponentContext(plugin.pluginContext, activityBase, 0);
 
 				} else {
 					//进入这里表示这个宿主可能要同时显示来自多个不同插件的组件, 也就没办法将Context替换成之中某一个插件的context,
@@ -224,7 +232,7 @@ public class PluginInjector {
 					PluginInjector.hackHostClassLoaderIfNeeded();
 
 					//不管怎样，如果打开的是宿主的Activity，都需要注入一个Context，用来在宿主中startActivity和sendBroadcast时检查目标是否为插件组件
-					Context mainContext = new PluginBaseContextWrapper(activity.getBaseContext());
+					Context mainContext = new PluginBaseContextWrapper(activityBase);
 					hackActivity.setBase(null);
 					hackActivity.attachBaseContext(mainContext);
 					return;
@@ -256,9 +264,42 @@ public class PluginInjector {
 		} else {
 			// 如果是打开宿主程序的activity，注入一个无害的Context，用来在宿主程序中startService和sendBroadcast时检查打开的对象是否是插件中的对象
 			// 插入Context
-			Context mainContext = new PluginBaseContextWrapper(activity.getBaseContext());
+			Context mainContext = new PluginBaseContextWrapper(activityBase);
 			hackActivity.setBase(null);
 			hackActivity.attachBaseContext(mainContext);
+		}
+	}
+
+	@TargetApi(Build.VERSION_CODES.S)
+	private static final class HostAttributionContext extends ContextWrapper {
+
+		private final Context hostContext;
+
+		private HostAttributionContext(Context base, Context hostContext) {
+			super(base);
+			this.hostContext = hostContext;
+		}
+
+		private static Context wrapIfNeeded(Context base) {
+			Context hostContext = FairyGlobal.getHostApplication();
+			AttributionSource source = base.getAttributionSource();
+			AttributionSource hostSource = hostContext.getAttributionSource();
+			if (source.getUid() == hostSource.getUid()
+					&& !TextUtils.equals(source.getPackageName(), hostSource.getPackageName())) {
+				return new HostAttributionContext(base, hostContext);
+			}
+			return base;
+		}
+
+		@Override
+		public AttributionSource getAttributionSource() {
+			return hostContext.getAttributionSource();
+		}
+
+		@Override
+		public ContentResolver getContentResolver() {
+			// Resolver 从创建它的 Context 取归因，只覆盖外层 Context 的归因不够。
+			return hostContext.getContentResolver();
 		}
 	}
 

@@ -105,7 +105,7 @@ public class HackActivityThread {
         if (hackActivityThread != null) {
             Instrumentation originalInstrumentation = hackActivityThread.getInstrumentation();
             if (!(originalInstrumentation instanceof PluginInstrumentionWrapper)) {
-                hackActivityThread.setInstrumentation(new PluginInstrumentionWrapper(originalInstrumentation));
+                hackActivityThread.setInstrumentation(PluginInstrumentionWrapper.create(originalInstrumentation));
             }
         } else {
             LogUtil.e("wrapInstrumentation fail!!");

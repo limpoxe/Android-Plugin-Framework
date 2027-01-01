@@ -44,6 +44,17 @@ public class HackInstrumentation {
         return (Instrumentation.ActivityResult) result;
     }
 
+    public Instrumentation.ActivityResult execStartActivity(Context who, IBinder contextThread, IBinder token, String target,
+                                                            Intent intent, int requestCode, Bundle options) {
+
+        Object result = RefInvoker.invokeMethod(instance, Instrumentation.class.getName(),
+                Method_execStartActivity, new Class[] { Context.class, IBinder.class, IBinder.class, String.class,
+                        Intent.class, int.class, Bundle.class }, new Object[] { who, contextThread, token, target,
+                        intent, requestCode, options });
+
+        return (Instrumentation.ActivityResult) result;
+    }
+
     public void execStartActivities(Context who, IBinder contextThread, IBinder token, Activity target,
                                     Intent[] intents, Bundle options) {
 
@@ -53,10 +64,9 @@ public class HackInstrumentation {
                                 Bundle.class}, new Object[]{who, contextThread, token, target, intents, options});
     }
 
-    public void execStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token, Activity target,
-                                          Intent[] intents, Bundle options, int userId) {
-
-        RefInvoker.invokeMethod(instance, Instrumentation.class.getName(),
+    public Integer execStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token, Activity target,
+                                              Intent[] intents, Bundle options, int userId) {
+        return (Integer) RefInvoker.invokeMethod(instance, Instrumentation.class.getName(),
                 Method_execStartActivitiesAsUser, new Class[] { Context.class, IBinder.class, IBinder.class, Activity.class,
                         Intent[].class, Bundle.class, int.class }, new Object[] { who, contextThread, token, target,
                         intents, options, userId });
@@ -162,5 +172,15 @@ public class HackInstrumentation {
                         token, target, intent, requestCode, options, ignoreTargetSecurity, userId});
 
         return (Instrumentation.ActivityResult)result;
+    }
+
+    public Instrumentation.ActivityResult execStartActivityAsCaller(
+            Context who, IBinder contextThread, IBinder token, Activity target, Intent intent,
+            int requestCode, Bundle options, IBinder permissionToken, boolean ignoreTargetSecurity, int userId) {
+        return (Instrumentation.ActivityResult) RefInvoker.invokeMethod(instance, Instrumentation.class.getName(),
+                Method_execStartActivityAsCaller, new Class[] { Context.class, IBinder.class, IBinder.class, Activity.class,
+                        Intent.class, int.class, Bundle.class, IBinder.class, boolean.class, int.class },
+                new Object[] { who, contextThread, token, target, intent, requestCode, options, permissionToken,
+                        ignoreTargetSecurity, userId });
     }
 }

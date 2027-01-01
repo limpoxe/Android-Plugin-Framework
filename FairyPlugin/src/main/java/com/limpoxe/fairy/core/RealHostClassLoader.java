@@ -56,7 +56,7 @@ public class RealHostClassLoader extends DexClassLoader {
             }
 
             LogUtil.e("到了这里说明出bug了,这里做个容错处理, 避免出现classnotfound", className);
-            return RealHostClassLoader.TolerantService.class;
+            return TolerantService.class;
 
         } else if (className.startsWith(PluginIntentResolver.CLASS_PREFIX_RECEIVER)) {
 
@@ -71,7 +71,7 @@ public class RealHostClassLoader extends DexClassLoader {
             }
 
             LogUtil.e("到了这里说明出bug了,这里做个容错处理, 避免出现classnotfound", className);
-            return RealHostClassLoader.TolerantBroadcastReceiver.class;
+            return TolerantBroadcastReceiver.class;
         }
 
         //如果这里出现classnotfound，但是className确实是一个插件的receiver或者service，

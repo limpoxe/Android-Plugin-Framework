@@ -541,7 +541,7 @@ public class PluginIntentFilter implements Serializable {
      * them.  If no scheme specific parts are included, then only the scheme must match.
      *
      * <p>The "scheme specific part" that this matches against is the string returned
-     * by {@link android.net.Uri#getSchemeSpecificPart() Uri.getSchemeSpecificPart}.
+     * by {@link Uri#getSchemeSpecificPart() Uri.getSchemeSpecificPart}.
      * For Uris that contain a path, this kind of matching is not generally of interest,
      * since {@link #addDataAuthority(String, String)} and
      * {@link #addDataPath(String, int)} can provide a better mechanism for matching

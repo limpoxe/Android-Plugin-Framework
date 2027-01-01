@@ -9,6 +9,8 @@ import android.content.pm.Signature;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.text.TextUtils;
 import android.util.Base64;
 
@@ -17,6 +19,7 @@ import com.limpoxe.fairy.core.FairyGlobal;
 import com.limpoxe.fairy.core.PluginCreator;
 import com.limpoxe.fairy.core.PluginLauncher;
 import com.limpoxe.fairy.core.localservice.LocalServiceManager;
+import com.limpoxe.fairy.manager.mapping.StubActivityMappingProcessor;
 import com.limpoxe.fairy.util.FileUtil;
 import com.limpoxe.fairy.util.LogUtil;
 import com.limpoxe.fairy.util.PackageVerifyer;
@@ -26,6 +29,8 @@ import com.limpoxe.fairy.util.RefInvoker;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
@@ -296,7 +301,7 @@ class PluginManagerService {
 
 			final String destApkPath = pluginDescriptor.getInstalledPath();
 			LogUtil.w("复制插件到插件目录", destApkPath);
-			boolean isCopySuccess = FileUtil.copyFile(srcPluginFile, destApkPath);
+			boolean isCopySuccess = copyInstalledApk(srcPluginFile, destApkPath);
 			new File(srcPluginFile).delete();
 			srcPluginFile = null;
 			if (!isCopySuccess) {
@@ -312,6 +317,7 @@ class PluginManagerService {
 				pluginDescriptor.setApplicationIcon(packageInfo.applicationInfo.icon);
 				pluginDescriptor.setApplicationLogo(packageInfo.applicationInfo.logo);
 			}
+			StubActivityMappingProcessor.prepareTranslucentStubs(pluginDescriptor);
 
 			// 先解压so到临时目录，再从临时目录复制到插件so目录。 在构造插件Dexclassloader的时候，会使用这个so目录作为参数
 			File tempUnzipDir = new File(pluginDescriptor.getVersionedRootDir(), "temp");
@@ -385,6 +391,39 @@ class PluginManagerService {
 				postWakeup(pluginDescriptor);
 			}
 			return new InstallResult(PluginManagerHelper.SUCCESS, pluginDescriptor.getPackageName(), pluginDescriptor.getVersion());
+		}
+	}
+
+	private static boolean copyInstalledApk(String sourcePath, String destPath) {
+		File parent = new File(destPath).getParentFile();
+		File temp = null;
+		try {
+			if (!parent.isDirectory()) {
+				parent.mkdirs();
+			}
+			temp = File.createTempFile("plugin-", ".apk.tmp", parent);
+			try (FileInputStream input = new FileInputStream(sourcePath);
+					 FileOutputStream output = new FileOutputStream(temp)) {
+				// The open descriptor can finish writing after the file is marked read-only.
+				if (!temp.setReadOnly()) {
+					throw new IOException("Could not mark plugin APK read-only: " + temp);
+				}
+				byte[] buffer = new byte[48 * 1024];
+				int count;
+				while ((count = input.read(buffer)) != -1) {
+					output.write(buffer, 0, count);
+				}
+			}
+			Os.rename(temp.getAbsolutePath(), destPath);
+			temp = null;
+			return true;
+		} catch (IOException | ErrnoException e) {
+			LogUtil.printException("PluginManagerService.copyInstalledApk", e);
+			return false;
+		} finally {
+			if (temp != null && !temp.delete()) {
+				LogUtil.w("Could not delete temporary plugin APK", temp);
+			}
 		}
 	}
 

@@ -43,6 +43,20 @@ public class AndroidAppINotificationManager extends MethodProxy {
         LogUtil.d("安装完成");
     }
 
+    @Override
+    public Object beforeInvoke(Object target, Method method, Object[] args) {
+        if ("createNotificationChannels".equals(method.getName())
+                && args != null && args.length == 2 && args[0] instanceof String) {
+            String packageName = (String) args[0];
+            String hostPackageName = FairyGlobal.getHostApplication().getPackageName();
+            if (!hostPackageName.equals(packageName)
+                    && PluginManagerHelper.getPluginDescriptorByPluginId(packageName) != null) {
+                args[0] = hostPackageName;
+            }
+        }
+        return super.beforeInvoke(target, method, args);
+    }
+
     public static class enqueueNotification extends MethodDelegate {
         @Override
         public Object beforeInvoke(Object target, Method method, Object[] args) {

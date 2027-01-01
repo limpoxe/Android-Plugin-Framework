@@ -1,0 +1,4 @@
+-dontwarn android.app.IAppTask
+-keep class com.limpoxe.fairy.content.** {*;}
+-keep class * extends android.app.Instrumentation {*;}
+-keep class * extends android.content.ContextWrapper {*;}
