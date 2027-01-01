@@ -356,7 +356,7 @@ abstract class FairyHostAbi extends DefaultTask {
         digest.digest().encodeHex().toString()
     }
 
-    private static String typeDescriptor(String type) {
+    static String typeDescriptor(String type) {
         if (type.endsWith('[]')) {
             return '[' + typeDescriptor(type[0..-3])
         }
@@ -553,14 +553,16 @@ abstract class FairyLinkageRules extends DefaultTask {
                 }) {
             throw new GradleException("Fairy: BAR 中的 DEX 或 ABI 索引与宿主构建记录 ${metadata} 不匹配。请检查 classes*.dex 和 ${indexes} 是否齐全且指纹一致，并使用同一次宿主构建导出的完整 BAR。")
         }
-        FairyLinkageRules.verifyLegacyDefaults(directory, dex, [baseline.get().asFile, new File(directory, 'support.jar')] + remoteOriginals.files)
+        List<File> originals = [baseline.get().asFile, new File(directory, 'support.jar')] + remoteOriginals.files
+        def interfaceIdentities = FairyLinkageRules.inspectHostInterfaces(directory, dex, originals)
         File out = output.get().asFile
         out.mkdirs()
         for (String name : indexes) {
             java.nio.file.Files.copy(new File(directory, name).toPath(), new File(out, name).toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         }
-        java.nio.file.Files.copy(mapping.get().asFile.toPath(), new File(out, 'host.map').toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        new File(out, 'link.pro').setText("# ${info.getProperty('mapping')}\n-applymapping host.map\n", 'UTF-8')
+        File workingMap = new File(out, 'host.map')
+        FairyLinkageRules.writeWorkingMapping(mapping.get().asFile, workingMap, interfaceIdentities)
+        new File(out, 'link.pro').setText("# ${FairyLinkageRules.sha256(workingMap)}\n-applymapping host.map\n", 'UTF-8')
     }
 
     static String sha256(File file) {
@@ -574,7 +576,7 @@ abstract class FairyLinkageRules extends DefaultTask {
         digest.digest().encodeHex().toString()
     }
 
-    private static void verifyLegacyDefaults(File directory, List<File> dex, Collection<File> originals) {
+    private static Map<String, Set<String>> inspectHostInterfaces(File directory, List<File> dex, Collection<File> originals) {
         Map<String, String> classes = readClassMappings(directory)
         Map<String, Map<String, String>> virtual = [:]
         new File(directory, 'virtual-methods.txt').eachLine('UTF-8') { line ->
@@ -585,26 +587,34 @@ abstract class FairyLinkageRules extends DefaultTask {
         }
         def runtime = [:]
         dex.each { file -> runtime.putAll(new FairyDexAbi(file.bytes).readClasses()) }
+        Map<String, Set<String>> identities = [:]
         originals.each { jar ->
             FairyLinkageRules.readJar(jar) { ClassReader reader ->
                 String owner = reader.className
                 String targetOwner = classes[owner]
                 def methods = runtime[targetOwner]?.methods
                 Map<String, String> names = virtual[owner]
-                if (!methods || !names || (reader.access & Opcodes.ACC_INTERFACE) == 0) return
+                if (!methods || (reader.access & Opcodes.ACC_INTERFACE) == 0) return
                 reader.accept(new ClassVisitor(Opcodes.ASM9) {
                     @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
-                        String target = names[name + ':' + desc]
+                        String target = names?.get(name + ':' + desc)
                         if (target != null && FairyHostAbi.isInterfaceDefault(reader.access, name, access)) {
                             String targetDesc = FairyHostAbi.mappedDescriptor(desc, classes)
                             FairyHostAbi.verifyDefaultMethod(owner, name, desc, targetOwner, target, targetDesc,
                                     methods[target + ':' + targetDesc])
+                        }
+                        if ((access & Opcodes.ACC_STATIC) != 0 && !name.startsWith('<')) {
+                            Integer actual = methods[name + ':' + FairyHostAbi.mappedDescriptor(desc, classes)]
+                            if (actual != null && (actual & Opcodes.ACC_STATIC) != 0) {
+                                identities.computeIfAbsent(owner) { new HashSet<String>() }.add(name + ':' + desc)
+                            }
                         }
                         return null
                     }
                 }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
             }
         }
+        identities
     }
 
     private static Map<String, String> readClassMappings(File abi) {
@@ -618,6 +628,68 @@ abstract class FairyLinkageRules extends DefaultTask {
         host
     }
 
+    private static boolean inlineFrame(List<String> previous, List<String> row) {
+        previous != null && row != null && row[4] != null && row[1] != null && row[1] == previous[1] &&
+                row[6] == previous[6] && row[5] != null && !row[5].contains(':')
+    }
+
+    private static void visitMethodMappings(File mapping, Set<String> owners, Closure<Boolean> visit) {
+        if (!owners) return
+        String owner
+        List<String> pending, previous
+        int lineNumber
+        boolean standalone
+        def flush = { List<String> next ->
+            if (pending == null) return
+            String desc = '(' + (pending[4] ? pending[4].split(',').collect { FairyHostAbi.typeDescriptor(it) }.join('') : '') + ')' +
+                    FairyHostAbi.typeDescriptor(pending[2])
+            boolean removable = standalone && !inlineFrame(previous, next)
+            if (!visit(owner, pending[3] + ':' + desc, pending[6] + ':' + desc, lineNumber, removable)) {
+                previous = pending
+            }
+            pending = null
+        }
+        mapping.eachLine('UTF-8') { String line, int number ->
+            def type = line =~ /^(\S+) -> \S+:$/
+            if (type.matches()) {
+                flush(null)
+                previous = null
+                owner = type[0][1].replace('.', '/')
+            } else if (owners.contains(owner)) {
+                def member = line =~ /^\s+(?:(\d+:\d+):)?(\S+) ([^\s(:]+)(?:\(([^)]*)\)(?::(\d+(?::\d+)?))?)? -> (\S+)$/
+                if (member.matches()) {
+                    List<String> row = member[0]
+                    boolean inline = inlineFrame(pending, row)
+                    if (!inline) flush(row)
+                    pending = row[4] == null ? null : row
+                    if (pending == null) previous = null
+                    standalone = !inline
+                    lineNumber = number
+                } else if (pending != null && line.trim()) {
+                    standalone = false
+                }
+            }
+        }
+        flush(null)
+    }
+
+    private static void writeWorkingMapping(File original, File working, Map<String, Set<String>> identities) {
+        Set<Integer> removed = new HashSet<>()
+        visitMethodMappings(original, identities.keySet()) { String owner, String from, String to, int line, boolean removable ->
+            // Even an identity seed on an interface static can mask a superclass's virtual mapping in R8.
+            removable && from == to && identities[owner].contains(from) && removed.add(line)
+        }
+        if (!removed) {
+            java.nio.file.Files.copy(original.toPath(), working.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            working.withWriter('UTF-8') { writer ->
+                original.eachLine('UTF-8') { String line, int number ->
+                    if (!removed.contains(number)) writer.write(line + '\n')
+                }
+            }
+        }
+    }
+
     static void validateProgram(File abi, File classes, List<File> classpath) {
         Map<String, String> host = readClassMappings(abi)
         Set<String> runtimeNames = new HashSet<>(new File(abi, 'runtime-types.txt').readLines('UTF-8'))
@@ -628,37 +700,58 @@ abstract class FairyLinkageRules extends DefaultTask {
                 virtual.computeIfAbsent(row[0]) { [:] }[row[1] + ':' + row[2]] = row[3] + ':' + row[2]
             }
         }
-        def headers = [:], program = [:]
+        def headers = [:], program = [:], hostVirtualAccess = [:]
+        Set<String> interfaceMappingCarriers = new HashSet<>()
+        Map<String, Set<String>> interfaceStatics = [:], superclassNonVirtuals = [:]
+        int notVirtual = Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
         def inspect = { ClassReader reader, boolean fromProgram ->
             String name = reader.className
+            boolean fromHost = !fromProgram && host.containsKey(name)
+            boolean isInterface = (reader.access & Opcodes.ACC_INTERFACE) != 0
             if (fromProgram && (host.containsKey(name) || runtimeNames.contains(name))) {
                 throw new GradleException("Fairy: 插件程序 JAR ${classes} 与宿主重复定义类型 ${name}。请对照 ${abi} 下的 classes.txt 和 runtime-types.txt，移除插件侧重复实现或重命名类型。")
             }
             headers[name] = reader.interfaces.toList() + [reader.superName]
-            if (!fromProgram && host.containsKey(name)) {
-                return
-            }
-            List<String> methods = []
+            if (fromProgram || (reader.access & Opcodes.ACC_ABSTRACT) != 0) interfaceMappingCarriers.add(name)
+            Map<String, Integer> methods = [:]
             reader.accept(new ClassVisitor(Opcodes.ASM9) {
                 @Override MethodVisitor visitMethod(int access, String method, String desc, String signature, String[] exceptions) {
-                    int notVirtual = Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
-                    if (!method.startsWith('<') && (fromProgram || (access & notVirtual) == 0)) {
-                        methods.add(method + ':' + desc)
+                    if (!method.startsWith('<')) {
+                        String key = method + ':' + desc
+                        if (fromHost && isInterface && (access & Opcodes.ACC_STATIC) != 0) {
+                            interfaceStatics.computeIfAbsent(name) { new HashSet<String>() }.add(key)
+                        } else if (fromHost && !isInterface && (access & notVirtual) != 0) {
+                            superclassNonVirtuals.computeIfAbsent(name) { new HashSet<String>() }.add(key)
+                        }
+                        if (fromProgram || (access & notVirtual) == 0) methods[key] = access
                     }
                     return null
                 }
             }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
             if (fromProgram) {
                 program[name] = methods
+            } else if (fromHost) {
+                hostVirtualAccess[name] = methods
             } else {
-                virtual[name] = methods.collectEntries { [(it): it] }
+                virtual[name] = methods.keySet().collectEntries { [(it): it] }
             }
         }
         classpath.each { file -> FairyLinkageRules.readJar(file) { inspect(it, false) } }
+        Map<String, Map<String, String>> staticMappings = [:], superclassMappings = [:]
+        visitMethodMappings(new File(abi, 'host.map'), (interfaceStatics.keySet() + superclassNonVirtuals.keySet()) as Set) {
+            String owner, String from, String to, int line, boolean removable ->
+            if (interfaceStatics[owner]?.contains(from)) {
+                staticMappings.computeIfAbsent(owner) { [:] }[from] = to
+            } else if (superclassNonVirtuals[owner]?.contains(from)) {
+                superclassMappings.computeIfAbsent(owner) { [:] }[from] = to
+            }
+            false
+        }
         FairyLinkageRules.readJar(classes) { inspect(it, true) }
-        program.each { name, methods ->
+        program.each { String name, Map<String, Integer> methods ->
             Set<String> visited = new HashSet<>()
             Map<String, String> originalToMapped = [:], mappedToOriginal = [:]
+            Set<String> overrides = new HashSet<>()
             List<String> pending = new ArrayList<>(headers[name])
             while (pending) {
                 String parent = pending.remove(pending.size() - 1)
@@ -670,10 +763,68 @@ abstract class FairyLinkageRules extends DefaultTask {
                         if ((fromConflict != null && fromConflict != to) || (toConflict != null && toConflict != from)) {
                             throw new GradleException("Fairy: 插件类型 ${name} 的宿主继承方法映射冲突：${parent}.${from} -> ${to}，已有正向映射 ${fromConflict}、反向映射 ${toConflict}。请核对继承关系和 ${abi} 中的虚方法映射。")
                         }
+                        Integer childAccess = methods[from]
+                        Integer parentAccess = hostVirtualAccess[parent]?.get(from)
+                        if (childAccess != null && (childAccess & notVirtual) == 0 && parentAccess != null &&
+                                ((parentAccess & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED)) != 0 ||
+                                        parent.substring(0, parent.lastIndexOf('/') + 1) == name.substring(0, name.lastIndexOf('/') + 1))) {
+                            overrides.add(from)
+                        }
                     }
                 }
             }
-            methods.each { method ->
+            if (staticMappings || superclassMappings) {
+                List<String> pendingInterfaces = []
+                Map<String, String> projected = [:], projectedOwners = [:]
+                // R8 takes interface mappings from program or abstract holders, not from concrete classpath holders.
+                visited.clear()
+                String holder = name
+                while (holder != null && visited.add(holder)) {
+                    List<String> parents = headers[holder]
+                    if (!parents) break
+                    if (staticMappings && interfaceMappingCarriers.contains(holder)) {
+                        pendingInterfaces.addAll(parents.subList(0, parents.size() - 1))
+                    }
+                    superclassMappings[holder]?.each { String from, String to ->
+                        if (!methods.containsKey(from)) return
+                        if (overrides.contains(from) && originalToMapped[from] != to) {
+                            throw new GradleException("Fairy: 宿主父类非虚方法 ${holder}.${from} -> ${to} 会覆盖插件 ${name}.${from} 的合法 override 映射 ${originalToMapped[from]}。请调整宿主方法或插件继承关系后重试。")
+                        }
+                        String previous = projected.putIfAbsent(from, to)
+                        if (previous != null && previous != to) {
+                            throw new GradleException("Fairy: 宿主父类非虚方法 ${holder}.${from} -> ${to} 与 ${projectedOwners[from]}.${from} -> ${previous} 对插件 ${name}.${from} 产生冲突。请调整宿主方法或插件继承关系后重试。")
+                        }
+                        projectedOwners.putIfAbsent(from, holder)
+                    }
+                    holder = parents.last()
+                }
+                visited.clear()
+                while (pendingInterfaces) {
+                    String parent = pendingInterfaces.remove(pendingInterfaces.size() - 1)
+                    if (!visited.add(parent)) continue
+                    List<String> parents = headers[parent]
+                    if (parents) pendingInterfaces.addAll(parents.subList(0, parents.size() - 1))
+                    staticMappings[parent]?.each { from, to ->
+                        String expected = overrides.contains(from) ? originalToMapped[from] : from
+                        if (methods.containsKey(from) && to != expected) {
+                            throw new GradleException("Fairy: 宿主接口静态方法 ${parent}.${from} -> ${to} 会误改插件方法 ${name}.${from}（应映射为 ${expected}）。请调整插件方法或宿主接口，变更宿主后需重新导出 BAR。")
+                        }
+                    }
+                }
+                if (projected) {
+                    Map<String, String> signatures = [:]
+                    methods.keySet().each { String from ->
+                        if (!projected.containsKey(from)) signatures.putIfAbsent(originalToMapped.get(from, from), from)
+                    }
+                    projected.each { String from, String to ->
+                        String other = signatures.putIfAbsent(to, from)
+                        if (other != null && other != from) {
+                            throw new GradleException("Fairy: 宿主父类非虚方法 ${projectedOwners[from]}.${from} -> ${to} 会使插件 ${name} 的 ${from} 与 ${other} 映射为同一签名 ${to}。请调整冲突方法后重试。")
+                        }
+                    }
+                }
+            }
+            methods.keySet().each { method ->
                 String to = originalToMapped.get(method, method)
                 if (mappedToOriginal.containsKey(to) && mappedToOriginal[to] != method) {
                     throw new GradleException("Fairy: 插件方法 ${name}.${method} 与宿主继承方法 ${mappedToOriginal[to]} 将映射为同一签名 ${to}。请调整插件方法，或用修正宿主映射后重新导出的 BAR。")
