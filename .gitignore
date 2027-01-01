@@ -17,3 +17,4 @@ build-cache.lock
 dump.txt
 .cxx
 .externalNativeBuild
+/.qoder

@@ -119,7 +119,7 @@ def hostbarName = project(':Samples:PluginMain').android.defaultConfig.versionNa
 
 dependencies {
 
-    api project(":Samples:plugintest3");
+    api project(":Samples:PluginTest3");
 
     debugCompileOnly files(project(':Samples:PluginTestBase').getBuildDir().absolutePath + '/outputs/PluginTestBase-f1Debug.jar')
             .builtBy(':Samples:PluginTestBase:bundleF1DebugClassesToCompileJar')

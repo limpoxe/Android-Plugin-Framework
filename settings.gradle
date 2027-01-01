@@ -8,7 +8,7 @@ include ':Samples:PluginTestBase'
 include ':Samples:PluginHelloWorld'
 include ':Samples:PluginTest'
 include ':Samples:PluginTest2'
-include ':Samples:plugintest3'
+include ':Samples:PluginTest3'
 include ':Samples:wxsdklibrary'
 include ':Samples:baidumapsdk'
 }

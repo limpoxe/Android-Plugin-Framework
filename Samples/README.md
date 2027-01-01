@@ -1,17 +1,17 @@
 
 目录结构
 
-| 文件夹        |     说明     |
-| :----------- | :-----------|
-| baidumapsdk | 独立插件工程 测试百度地图|
-| PluginTestBase | 非独立插件工程 |
+| 文件夹              |     说明     |
+|:-----------------| :-----------|
+| baidumapsdk      | 独立插件工程 测试百度地图|
+| PluginTestBase   | 非独立插件工程 |
 | PluginHelloWorld | 独立插件工程 |
-| PluginMain | 宿主工程 |
-| PluginShareLib | 宿主的依赖 |
-| PluginTest | 非独立插件工程 |
-| PluginTest2 | 非独立插件工程 |
-| plugintest3 | 非独立插件工程依赖 |
-| wxsdklibrary | 非独立插件工程 测试微信分享|
+| PluginMain       | 宿主工程 |
+| PluginShareLib   | 宿主的依赖 |
+| PluginTest       | 非独立插件工程 |
+| PluginTest2      | 非独立插件工程 |
+| PluginTest3      | 非独立插件工程依赖 |
+| wxsdklibrary     | 非独立插件工程 测试微信分享|
      
 编译宿主会产生宿主apk
 
