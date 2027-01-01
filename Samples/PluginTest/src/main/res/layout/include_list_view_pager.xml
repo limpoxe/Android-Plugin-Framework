@@ -16,7 +16,7 @@
   -->
 
 <androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:host="http://schemas.android.com/apk/res/com.example.pluginmain"
     android:id="@+id/main_content"
     android:layout_width="match_parent"
     android:layout_height="match_parent">
@@ -25,25 +25,25 @@
         android:id="@+id/appbar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:theme="@style/ThemeOverlay.AppCompat.Dark.ActionBar">
+        android:theme="@com.example.pluginmain:style/ThemeOverlay.AppCompat.Dark.ActionBar">
 
         <androidx.appcompat.widget.Toolbar
             android:id="@+id/toolbar"
             android:layout_width="match_parent"
-            android:layout_height="?attr/actionBarSize"
-            android:background="?attr/colorPrimary"
-            app:popupTheme="@style/ThemeOverlay.AppCompat.Light"
-            app:layout_scrollFlags="scroll|enterAlways|snap" />
+            android:layout_height="?com.example.pluginmain:attr/actionBarSize"
+            android:background="?com.example.pluginmain:attr/colorPrimary"
+            host:popupTheme="@com.example.pluginmain:style/ThemeOverlay.AppCompat.Light"
+            host:layout_scrollFlags="scroll|enterAlways|snap" />
 
         <com.google.android.material.tabs.TabLayout
             android:id="@+id/tabs"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            app:tabBackground="@drawable/tablayout_bg"
-            app:tabIndicatorHeight="0dp"
-            app:tabSelectedTextColor="@color/text_color"
-            app:tabTextAppearance="@style/TabLayoutTextStyle"
-            app:tabTextColor="@color/tab_text_color"/>
+            host:tabBackground="@drawable/tablayout_bg"
+            host:tabIndicatorHeight="0dp"
+            host:tabSelectedTextColor="@color/text_color"
+            host:tabTextAppearance="@style/TabLayoutTextStyle"
+            host:tabTextColor="@color/tab_text_color"/>
 
     </com.google.android.material.appbar.AppBarLayout>
 
@@ -51,7 +51,7 @@
         android:id="@+id/viewpager"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        app:layout_behavior="@*com.example.pluginmain:string/appbar_scrolling_view_behavior" />
+        host:layout_behavior="@com.example.pluginmain:string/appbar_scrolling_view_behavior" />
 
     <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/fab"
@@ -59,8 +59,8 @@
         android:layout_height="wrap_content"
         android:layout_gravity="end|bottom"
         android:layout_margin="@dimen/fab_margin"
-        app:rippleColor="@color/float_color"
-        app:backgroundTint="#ff87ffeb"
+        host:rippleColor="@color/float_color"
+        host:backgroundTint="#ff87ffeb"
         android:src="@drawable/ic_done" />
 
 </androidx.coordinatorlayout.widget.CoordinatorLayout>

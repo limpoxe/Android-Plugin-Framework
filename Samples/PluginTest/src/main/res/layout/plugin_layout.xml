@@ -1,7 +1,8 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    xmlns:app="http://schemas.android.com/apk/res-auto">
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:host="http://schemas.android.com/apk/res/com.example.pluginmain">
 
     <LinearLayout
         android:id="@+id/content"
@@ -35,12 +36,12 @@
         <Button
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@*com.example.pluginmain:string/share_string_2" />
+            android:text="@com.example.pluginmain:string/share_string_2" />
 
         <Button
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@*com.example.pluginmain:string/share_string_1" />
+            android:text="@com.example.pluginmain:string/share_string_1" />
 
         <Button
             android:id="@+id/plugin_test_btn3"
@@ -62,7 +63,7 @@
             android:layout_width="fill_parent"
             android:layout_height="300dp"
             android:layout_alignParentBottom="true"
-            app:diagonal_gravity="left|right"
+            host:diagonal_gravity="left|right"
             android:background="@color/light_btn_normal_color" />
 
         <!-- 测试来自宿主的自定义控件的自定义属性 -->
@@ -71,7 +72,7 @@
             android:layout_height="wrap_content"
             android:layout_alignParentBottom="true"
             android:background="@android:color/black"
-            app:widthToheight="0.25"/>
+            host:widthToheight="0.25"/>
 
         <com.example.plugintest.view.PluginTestLayout
             android:layout_width="fill_parent"

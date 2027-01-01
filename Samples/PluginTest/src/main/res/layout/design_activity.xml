@@ -16,7 +16,7 @@
 -->
 
 <androidx.drawerlayout.widget.DrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:host="http://schemas.android.com/apk/res/com.example.pluginmain"
     android:id="@+id/drawer_layout"
     android:layout_height="match_parent"
     android:layout_width="match_parent"
@@ -31,7 +31,7 @@
         android:layout_gravity="start"
         android:fitsSystemWindows="true"
         android:background="@android:color/darker_gray"
-        app:headerLayout="@layout/nav_header"
-        app:menu="@menu/drawer_view"/>
+        host:headerLayout="@layout/nav_header"
+        host:menu="@menu/drawer_view"/>
 
 </androidx.drawerlayout.widget.DrawerLayout>

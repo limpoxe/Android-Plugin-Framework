@@ -15,11 +15,11 @@
   ~ limitations under the License.
   -->
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto">
+    xmlns:host="http://schemas.android.com/apk/res/com.example.pluginmain">
     <item
         android:id="@+id/action_night"
         android:title="@string/menu_night_mode"
-        app:showAsAction="never">
+        host:showAsAction="never">
         <menu>
             <group android:checkableBehavior="single">
                 <item
