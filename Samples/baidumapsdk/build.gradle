@@ -69,18 +69,6 @@ android {
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
-    implementation "com.google.android.material:material:${MATERIAL_VERSION}"
-    implementation "androidx.appcompat:appcompat:${APPCOMPAT_VERSION}"
+    implementation (libs.material)
+    implementation (libs.androidx.appcompat)
 }
-
-
-//afterEvaluate {
-//    tasks.getByName("packageDebug").doLast {
-//        copy {
-//            println "复制插件" + apkPathList.get(0).absolutePath + "到宿主assets目录"
-//            from apkPathList.get(0).getParent()
-//            include project.name + '-debug.apk'
-//            into(project(':Samples:PluginMain').getProjectDir().absolutePath + '/src/main/assets/')
-//        }
-//    }
-//}

@@ -67,8 +67,7 @@ def getDate() {
 def hostbarName = project(':Samples:PluginMain').android.defaultConfig.versionName
 
 dependencies {
-
-    implementation 'com.facebook.rebound:rebound:0.3.5'
+    implementation (libs.rebound)
 
     //支持使用maven坐标配置
     debugBaselinePatch files(project(':Samples:PluginMain').getBuildDir().absolutePath + "/distributions/host-${hostbarName}-F1Debug.bar")

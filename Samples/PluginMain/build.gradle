@@ -167,21 +167,23 @@ dependencies {
     implementation project(':Samples:PluginShareLib')
 
     // 宿主的 Maven API 依赖由 BAR 提供给非独立插件，只进入插件编译类路径
-    api "com.google.android.material:material:${MATERIAL_VERSION}"
-    api "androidx.appcompat:appcompat:${APPCOMPAT_VERSION}"
-    api "androidx.fragment:fragment:1.4.1"
-    api "androidx.core:core:1.7.0"
-    api 'org.greenrobot:eventbus:3.2.0'
-    api "org.jetbrains.kotlin:kotlin-stdlib:${KOTLIN_PLUGIN_VERSION}"
+    api(libs.material)
+    api(libs.androidx.appcompat)
+    api(libs.androidx.fragment)
+    api(libs.androidx.core)
+    api(libs.eventbus)
+    addProvider('api', libs.kotlin.stdlib) {dep ->
+        dep.version { constraint -> constraint.require(KOTLIN_PLUGIN_VERSION) }
+    }
 
-    implementation "androidx.navigation:navigation-fragment:2.4.2"
-    implementation "androidx.navigation:navigation-ui:2.4.2"
-    implementation "androidx.recyclerview:recyclerview:1.2.1"
-    implementation "androidx.startup:startup-runtime:1.1.1"
-    implementation "androidx.room:room-runtime:2.4.2"
-    annotationProcessor 'androidx.room:room-compiler:2.4.2'
+    implementation(libs.androidx.navigation)
+    implementation(libs.androidx.navigation.ui)
+    implementation(libs.androidx.recyclerview)
+    implementation(libs.androidx.startup.runtime)
+    implementation(libs.androidx.room.runtime)
+    annotationProcessor(libs.androidx.room.compiler)
 
-    implementation 'com.tencent.bugly:crashreport:2.1.5'
+    implementation(libs.bugly.crashreport)
 }
 
 fairy {

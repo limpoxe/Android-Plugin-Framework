@@ -59,18 +59,7 @@ android {
 }
 
 dependencies {
-    implementation "com.google.android.material:material:${MATERIAL_VERSION}"
-    implementation "androidx.appcompat:appcompat:${APPCOMPAT_VERSION}"
-    implementation "com.linkedin.dexmaker:dexmaker:2.28.1"
+    implementation (libs.material)
+    implementation (libs.androidx.appcompat)
+    implementation (libs.dexmaker)
 }
-
-//afterEvaluate {
-//    tasks.getByName("packageDebug").doLast {
-//        copy {
-//            println "复制插件" + apkPathList.get(0).absolutePath + "到宿主assets目录"
-//            from apkPathList.get(0).getParent()
-//            include project.name + '-debug.apk'
-//            into(project(':Samples:PluginMain').getProjectDir().absolutePath + '/src/main/assets/')
-//        }
-//    }
-//}
