@@ -17,6 +17,7 @@ android {
     defaultConfig {
         minSdkVersion MIN_SDK_VERSION
         targetSdkVersion TARGET_SDK_VERSION
+        consumerProguardFiles 'consumer-rules.pro'
     }
 
     lint {
@@ -55,7 +56,22 @@ android {
     }
 }
 
+// These stubs must come from Android at runtime, never from the AAR.
+def compileOnlyStubs = tasks.register('compileOnlyStubs', JavaCompile) {
+    source fileTree('src/compileOnly/java') { include '**/*.java' }
+    classpath = files(androidComponents.sdkComponents.bootClasspath)
+    options.release.set(8)
+    destinationDirectory.set(layout.buildDirectory.dir('intermediates/fairyCompileOnlyStubs/classes'))
+}
+
+def compileOnlyStubsJar = tasks.register('compileOnlyStubsJar', Jar) {
+    from(compileOnlyStubs.flatMap { it.destinationDirectory })
+    archiveFileName.set('fairy-compile-only-stubs.jar')
+    destinationDirectory.set(layout.buildDirectory.dir('intermediates/fairyCompileOnlyStubs'))
+}
+
 dependencies {
+    compileOnly files(compileOnlyStubsJar)
     compileOnly 'androidx.collection:collection:1.1.0'
     //这个依赖不是必须, 引入这个库是为了增强插件间通信能力
     //https://github.com/limpoxe/Android-ServiceManager
