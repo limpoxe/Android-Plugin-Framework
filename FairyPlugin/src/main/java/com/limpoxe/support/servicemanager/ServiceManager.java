@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
 
@@ -32,13 +33,19 @@ public class ServiceManager {
         ContentProviderCompat.call(ServiceProvider.buildUri(),
                 ServiceProvider.REPORT_BINDER, null, argsBundle);
 
-        ServiceManager.sApplication.registerReceiver(new BroadcastReceiver() {
+        BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 //服务进程挂掉以后 或者服务进程主动通知清理时,移除客户端的代理缓存
                 ServicePool.unRegister(intent.getStringExtra(ServiceProvider.NAME));
             }
-        }, new IntentFilter(ACTION_SERVICE_DIE_OR_CLEAR));
+        };
+        IntentFilter filter = new IntentFilter(ACTION_SERVICE_DIE_OR_CLEAR);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            application.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            application.registerReceiver(receiver, filter);
+        }
     }
 
     public static Object getService(String name) {
