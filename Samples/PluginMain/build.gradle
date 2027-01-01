@@ -176,7 +176,7 @@ dependencies {
         dep.version { constraint -> constraint.require(KOTLIN_PLUGIN_VERSION) }
     }
 
-    implementation(libs.androidx.navigation)
+    implementation(libs.androidx.navigation.fragment)
     implementation(libs.androidx.navigation.ui)
     implementation(libs.androidx.recyclerview)
     implementation(libs.androidx.startup.runtime)
