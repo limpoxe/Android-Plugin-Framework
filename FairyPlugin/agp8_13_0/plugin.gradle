@@ -11,6 +11,8 @@ import javax.xml.transform.sax.TransformerHandler
 import javax.xml.transform.stream.StreamResult
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.regex.Matcher
 import java.util.regex.Pattern
 
@@ -48,13 +50,14 @@ File baselineBar
 File baselineAttrs
 File selectedBaseline
 String baselineBarName
-def pluginAttrs = layout.buildDirectory.file('outputs/public_attrs.properties')
 def hostInfo = new Properties()
 def baselineAvailable = false
 def linkedDexChecks = [:]
 def modernVariants = [:]
+def pluginResourceIds = [:]
 Map<String, String> variantTaskBuildTypes = [:]
 Map<String, String> publicModules = [:], privateModules = [:]
+Map<String, List<String>> mavenFingerprints = [:]
 
 def resolveBaseline = { String buildType ->
     def specific = configurations.findByName("${buildType}BaselinePatch")
@@ -70,16 +73,46 @@ def resolveBaseline = { String buildType ->
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     modernVariants[variant.name] = variant
     if (!baselineAvailable) return
-    if (!plugins.hasPlugin('com.android.application')) return
-    fairyApkVerifier?.call(variant, baselineBar, baselineBarName)
+    if (!plugins.hasPlugin('com.android.application')) {
+        // Library packaging merges raw resources; only the APK link consumes compiled patches.
+        File patchRes = new File(baselineDir, 'theme_patch/' + hostInfo.getProperty('host.varDirName') + '/res')
+        variant.sources.res.addStaticSourceDirectory(patchRes.absolutePath)
+        return
+    }
     String name = variant.name.capitalize()
+    def applicationId = variant.applicationId
+    def attrsFile = layout.buildDirectory.file("intermediates/fairyPluginResourceIds/${variant.dirName}/public_attrs.properties")
+    def prepareAttrs = tasks.register("prepare${name}FairyBaselineAttrs") { task ->
+        task.inputs.file(baselineAttrs).withPathSensitivity(PathSensitivity.NONE)
+        task.inputs.property('applicationId', applicationId)
+        task.outputs.file(attrsFile)
+        task.doLast {
+            String packageName = applicationId.get()
+            project.copy {
+                from baselineAttrs
+                into attrsFile.get().asFile.parentFile
+                filter { String line ->
+                    (packageName + line.substring(line.indexOf(':')))
+                            .replace('public_static_final_host', 'public_static_final_plugin')
+                            .replace('0x7f3', '0x7f0')
+                            .replace('0x7f4', '0x7f1')
+                }
+            }
+        }
+    }
+    pluginResourceIds[variant.name] = [file: attrsFile, producer: prepareAttrs]
+    variant.androidResources.aaptAdditionalParameters.addAll(attrsFile.map { attrs ->
+        ['-I', baselineBar.absolutePath, '--package-id', '0x7f', '--allow-reserved-package-id',
+         '--stable-ids', attrs.asFile.absolutePath]
+    })
+    fairyApkVerifier?.call(variant, baselineBar, baselineBarName)
     def loader = androidComponents.class.classLoader
     def dexType = loader.loadClass('com.android.build.gradle.internal.scope.InternalMultipleArtifactType$DEX').getField('INSTANCE').get(null)
     def runtimeTypes = null
     if (hostInfo.getProperty('host.minifyEnabled', 'false').toBoolean()) {
-        if (fairyMinify == null) throw new GradleException('Fairy: 混淆宿主 BAR 需要加载 minify.gradle。')
-        runtimeTypes = fairyMinify.preparePlugin(variant, baselineDir, hostInfo, privateModules) { coordinates ->
-            FairyRemoteContract.resolveJars(project, variant.runtimeConfiguration, coordinates)
+        if (fairyMinify == null) throw new GradleException("Fairy: 插件变体 ${name} 使用的混淆宿主 BAR ${selectedBaseline} 需要 Fairy 混淆支持。请使用同一版本的 plugin.gradle 和 minify.gradle。")
+        runtimeTypes = fairyMinify.preparePlugin(variant, baselineDir, hostInfo, publicModules.values(), privateModules) { coordinates ->
+            FairyRemoteContract.resolveJars(project, variant.runtimeConfiguration, coordinates, mavenFingerprints, baselineBarName)
         }
     }
     linkedDexChecks[variant.name] = tasks.register("verify${name}FairyDex", FairyPluginDexCheck) {
@@ -138,23 +171,21 @@ androidComponents.finalizeDsl { dsl ->
         File contract = new File(baselineDir, 'fairy-dependencies')
         def format = new File(contract, 'format.properties')
         if (!format.isFile() || format.getText('UTF-8').trim() != 'version=1') {
-            throw new GradleException('Fairy: BAR 缺少新版依赖清单，请用 AGP 8.13 宿主脚本重新导出。')
+            throw new GradleException("Fairy: 宿主 BAR ${selected} 的 fairy-dependencies/format.properties 缺失或内容不是 version=1。请用与插件匹配的宿主脚本重新导出 BAR。")
         }
         publicModules = FairyRemoteContract.read(new File(contract, 'api.tsv'))
         privateModules = FairyRemoteContract.read(new File(contract, 'non-api.tsv'))
+        mavenFingerprints = FairyRemoteContract.readFingerprints(new File(contract, 'artifacts.tsv'))
         if (!Collections.disjoint(publicModules.keySet(), privateModules.keySet())) {
-            throw new GradleException('Fairy: BAR 的 API 与非 API 远程依赖清单互相冲突。')
+            throw new GradleException("Fairy: 宿主 BAR ${selected} 的 fairy-dependencies/api.tsv 和 non-api.tsv 包含相同的 Maven 模块。每个模块只能登记在一份清单中；请重新导出宿主 BAR。")
         }
         baselineAvailable = true
+        if (plugins.hasPlugin('com.android.library')) {
+            project.extensions.add('fairyLibraryBaseline', [bar: baselineBar, source: selectedBaseline])
+        }
     } else if (baselineDir.exists()) {
         project.delete(baselineDir)
     }
-
-    dsl.androidResources.additionalParameters(
-            '-I', baselineBar.absolutePath,
-            '--package-id', '0x7f',
-            '--allow-reserved-package-id',
-            '--stable-ids', pluginAttrs.get().asFile.absolutePath)
 }
 
 gradle.taskGraph.whenReady { graph ->
@@ -167,42 +198,16 @@ gradle.taskGraph.whenReady { graph ->
     File expected = bars.values().iterator().next()
     def details = bars.collect { type, bar -> "  - ${type}: ${bar.absolutePath}" }.join('\n')
     if (bars.values().any { it != expected && java.nio.file.Files.mismatch(expected.toPath(), it.toPath()) != -1L }) {
-        throw new GradleException("[Fairy] 插件工程 ${project.path} 本次构建涉及不同的宿主 BAR，一次 Gradle 调用只能使用一份 BAR。请按变体分别执行构建任务。\n${details}")
+        throw new GradleException("[Fairy] 插件工程 ${project.path} 的构建涉及不同的宿主 BAR；一次 Gradle 调用只能使用一份。请按下列 buildType 分开执行完整的变体任务。\n${details}")
     }
     if (!baselineAvailable || java.nio.file.Files.mismatch(baselineBar.toPath(), expected.toPath()) != -1L) {
         def selectedPath = selectedBaseline?.absolutePath ?: '未选中 BAR'
-        throw new GradleException("[Fairy] 插件工程 ${project.path} 选中的宿主 BAR 与本次执行的变体不一致。请使用完整的变体任务名，单独执行插件构建任务。\n  已选 BAR：${selectedPath}\n  变体要求的 BAR：\n${details}")
+        throw new GradleException("[Fairy] 插件工程 ${project.path} 选中的宿主 BAR 与待构建变体要求的 BAR 不一致。请使用完整的变体任务名分别构建。\n  已选 BAR：${selectedPath}\n  变体要求的 BAR：\n${details}")
     }
 }
 
 afterEvaluate {
     def isApplicationModule = getPlugins().hasPlugin("com.android.application")
-    if (isApplicationModule) {
-        if (android.defaultConfig.applicationId == null) {
-            throw new Exception("插件build.gradle未配置android.defaultConfig.applicationId")
-        }
-    }
-    def prepareAttrs
-    if (isApplicationModule) {
-        prepareAttrs = tasks.register('prepareFairyBaselineAttrs') { task ->
-            def packageName = android.defaultConfig.applicationId
-            task.inputs.file(baselineAttrs)
-            task.inputs.property('packageName', packageName)
-            task.outputs.file(pluginAttrs)
-            task.doLast {
-                project.copy {
-                    from baselineAttrs
-                    into pluginAttrs.get().asFile.parentFile
-                    filter { String line ->
-                        (packageName + line.substring(line.indexOf(':')))
-                                .replace('public_static_final_host', 'public_static_final_plugin')
-                                .replace('0x7f3', '0x7f0')
-                                .replace('0x7f4', '0x7f1')
-                    }
-                }
-            }
-        }
-    }
 
     def moduleVariants = isApplicationModule ? android.applicationVariants : android.libraryVariants
     for (legacyVariant in moduleVariants) {
@@ -213,6 +218,8 @@ afterEvaluate {
         if (isApplicationModule) {
             baselineTaskNames.addAll(["process${taskSuffix}Resources", "process${taskSuffix}Manifest",
                                       "verify${taskSuffix}FairyDex", "verify${taskSuffix}FairyApk"])
+        } else {
+            baselineTaskNames.add("package${taskSuffix}Resources")
         }
         baselineTaskNames.each { variantTaskBuildTypes[it.toString()] = variant.buildType }
         def runtime = variant.runtimeConfiguration
@@ -227,12 +234,29 @@ afterEvaluate {
             }
             FairyRemoteContract.install(compile, rawCompile, publicModules, privateModules)
             FairyRemoteContract.install(runtime, rawRuntime, publicModules, privateModules)
+            if (isApplicationModule) {
+                runtime.incoming.afterResolve { resolved ->
+                    def result = resolved.resolutionResult
+                    def ownId = result.root.id
+                    result.allComponents.each { component ->
+                        def id = component.id
+                        if (id instanceof ProjectComponentIdentifier && id != ownId && id.build == ownId.build) {
+                            def library = project.rootProject.findProject(id.projectPath)
+                            def libraryBaseline = library?.extensions?.findByName('fairyLibraryBaseline')
+                            if (libraryBaseline != null && java.nio.file.Files.mismatch(baselineBar.toPath(), libraryBaseline.bar.toPath()) != -1L) {
+                                throw new GradleException("[Fairy] 插件 ${project.path} 的 ${varName} 变体与源码库 ${id.projectPath} 使用不同的宿主 BAR，请让两个模块使用同一份 BAR。\n" +
+                                        "  插件 BAR：${selectedBaseline.absolutePath}\n  源码库 BAR：${libraryBaseline.source.absolutePath}")
+                            }
+                        }
+                    }
+                }
+            }
             def provided = configurations.maybeCreate("${varName}FairyHostProvided")
             provided.canBeResolved = false
             provided.canBeConsumed = false
             compile.extendsFrom(provided)
             dependencies.add(provided.name, files(new File(baselineDir, 'host_classes.jar'),
-                    FairyRemoteContract.resolveJars(project, runtime, publicModules.values())))
+                    FairyRemoteContract.resolveJars(project, runtime, publicModules.values(), mavenFingerprints, baselineBarName)))
 
             def coordinates = publicModules.values().toList().sort()
             legacyVariant.getPreBuildProvider().configure {
@@ -244,15 +268,14 @@ afterEvaluate {
             }
         }
 
-        legacyVariant.getMergeResourcesProvider().configure { mergeTask ->
-            mergeTask.inputs.file(baselineBar)
-            mergeTask.doLast {
-                File patchDir = new File(baselineDir, 'theme_patch/' + hostInfo.getProperty('host.varDirName'))
-                applyThemePatch(patchDir, mergeTask.outputDir.get().asFile)
-            }
-        }
-
         if (isApplicationModule) {
+            legacyVariant.getMergeResourcesProvider().configure { mergeTask ->
+                mergeTask.inputs.file(baselineBar)
+                mergeTask.doLast {
+                    File patchDir = new File(baselineDir, 'theme_patch/' + hostInfo.getProperty('host.varDirName'))
+                    applyThemePatch(patchDir, mergeTask.outputDir.get().asFile)
+                }
+            }
             legacyVariant.getPreBuildProvider().configure {
                 it.doLast {
                     if (runtime.canBeResolved) {
@@ -299,9 +322,9 @@ afterEvaluate {
                     projects.logger.log(LogLevel.ERROR, "宿主基线包信息：hostVersionName=" + hostVersionName + " hostVersionCode=" + hostVersionCode + " hostApplicationId=" + hostApplicationId + " hostBuildType=" + hostBuildType + " hostFlavorName=" + hostFlavorName)
                 } else {
                     if ("".equals(hostBarExtraRootDir) || !file(hostBarExtraRootDir).exists()) {
-                        throw new Exception("依赖的宿主基线文件不存在，请检查${project.name}工程的dependencies.baselinePatch依赖的文件是否存在。\n依赖的文件路径为：" + hostBarExtraRootDir)
+                        throw new Exception("Fairy: 插件工程 ${project.name} 的 ${varName} 变体找不到解包后的宿主基线。请检查 dependencies 中为该变体配置的 baselinePatch。\n  解包目录：" + hostBarExtraRootDir)
                     } else {
-                        throw new Exception("宿主基线包信息丢失")
+                        throw new Exception("Fairy: 无法写入插件变体 ${varName} 的 Manifest：BAR ${selectedBaseline} 的 HostInfo.prop 未提供 host.applicationId。请重新导出对应宿主变体的 BAR。")
                     }
                 }
 
@@ -318,7 +341,7 @@ afterEvaluate {
                                 ("hostApplicationId=\"" + hostApplicationId + "\" "));
                         manifestFile.write(modifyedManifestContent, 'UTF-8')
                     } else {
-                        throw new Exception("宿主基线包信息不全，请检查.")
+                        throw new Exception("Fairy: 无法写入插件变体 ${varName} 的 Manifest ${manifestFile}：BAR ${selectedBaseline} 的 HostInfo.prop 必须提供 host.versionName、host.versionCode 和 host.applicationId。当前值分别为 ${hostVersionName}、${hostVersionCode}、${hostApplicationId}。请重新导出对应宿主变体的 BAR。")
                     }
                 }
             }
@@ -332,9 +355,12 @@ afterEvaluate {
             }
 
             tasks.named("process${varName.capitalize()}Resources").configure { linkTask ->
-                linkTask.dependsOn(prepareAttrs)
-                linkTask.inputs.file(baselineBar)
-                linkTask.inputs.file(pluginAttrs)
+                linkTask.inputs.file(baselineBar).withPropertyName('fairyHostBar')
+                def resourceIds = pluginResourceIds[varName]
+                if (resourceIds != null) {
+                    linkTask.dependsOn(resourceIds.producer)
+                    linkTask.inputs.file(resourceIds.file).withPropertyName('fairyPluginResourceIds')
+                }
             }
             def dexCheck = linkedDexChecks[varName]
             if (dexCheck != null) {
@@ -365,23 +391,46 @@ def add(Set set, ResolvedDependencyResult dependencyResult) {
 
 class FairyRemoteContract {
     static Map<String, String> read(File index) {
-        if (!index.isFile()) throw new GradleException("Fairy: BAR 缺少 ${index.name}，请重新导出宿主 BAR。")
+        if (!index.isFile()) throw new GradleException("Fairy: 宿主 BAR 解包后缺少 ${index}。请重新导出包含完整 fairy-dependencies 清单的宿主 BAR。")
         Map<String, String> modules = [:]
         index.eachLine('UTF-8') { line ->
             List<String> parts = line.split('\t', -1).toList()
             if (parts.size() != 3 || parts.any { !(it ==~ /[^:\s]+/) }) {
-                throw new GradleException("Fairy: 无效的宿主 Maven 记录 ${line}。")
+                throw new GradleException("Fairy: ${index} 中的 Maven 记录无效：${line}。每行应为制表符分隔的 group、artifact、version 三列；各列不能为空或包含冒号、空白。请重新导出宿主 BAR。")
             }
             String key = parts[0] + ':' + parts[1]
             if (modules.putIfAbsent(key, parts.join(':')) != null) {
-                throw new GradleException("Fairy: BAR 重复登记宿主模块 ${key}。")
+                throw new GradleException("Fairy: ${index} 重复登记了宿主 Maven 模块 ${key}。同一 group:artifact 在这份清单中只能出现一次。请重新导出宿主 BAR。")
             }
         }
         modules
     }
 
-    static FileCollection resolveJars(Project project, Configuration runtime, Collection<String> coordinates) {
+    static Map<String, List<String>> readFingerprints(File index) {
+        Map<String, List<String>> fingerprints = [:]
+        if (!index.isFile()) return fingerprints
+        index.eachLine('UTF-8') { line ->
+            List<String> parts = line.split('\t', -1).toList()
+            if (parts.size() != 4 || parts[0..2].any { !(it ==~ /[^:\s]+/) } || !(parts[3] ==~ /[a-f0-9]{64}/)) {
+                throw new GradleException("Fairy: ${index} 中的 Maven 制品指纹记录无效：${line}。每行应为制表符分隔的 group、artifact、version 和 64 位小写十六进制 SHA-256。请重新导出宿主 BAR。")
+            }
+            fingerprints.computeIfAbsent(parts[0..2].join(':')) { [] }.add(parts[3])
+        }
+        fingerprints.values().each { it.unique().sort() }
+        fingerprints
+    }
+
+    static void requireFingerprints(Collection<String> coordinates, Map<String, List<String>> fingerprints, String subject) {
+        def missing = coordinates.findAll { !fingerprints[it] }.sort()
+        if (missing) {
+            throw new GradleException("Fairy: ${subject} 缺少 Maven 制品指纹 ${missing}，请用修复后的宿主脚本重新导出 BAR。")
+        }
+    }
+
+    static FileCollection resolveJars(Project project, Configuration runtime, Collection<String> coordinates,
+                                      Map<String, List<String>> fingerprints, String barName) {
         if (coordinates.isEmpty()) return project.files()
+        String subject = "${project.path} ${runtime.name}（BAR ${barName}）"
         def requested = coordinates.collect { gav -> project.dependencies.create(gav) { transitive = false } }
         def configuration = project.configurations.detachedConfiguration(requested as Dependency[])
         configuration.transitive = false
@@ -393,12 +442,42 @@ class FairyRemoteContract {
                     .findAll { it instanceof ModuleComponentIdentifier }
                     .collect { "${it.group}:${it.module}:${it.version}".toString() } as Set
             if (actual != new HashSet<>(coordinates)) {
-                throw new GradleException("Fairy: 仓库解析的宿主制品与 BAR 不一致，预期 ${coordinates}，实际 ${actual}。")
+                throw new GradleException("Fairy: ${subject} 解析到的 Maven 坐标与宿主 BAR 不一致。\n  BAR 要求：${coordinates}\n  插件仓库实际解析：${actual}\n  请检查仓库、版本约束和依赖替换规则。")
             }
         }
-        configuration.incoming.artifactView {
+        def raw = configuration.incoming.artifacts
+        def jars = configuration.incoming.artifactView {
             attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'android-classes-jar')
         }.files
+        def verified = project.objects.property(Boolean)
+        verified.set(project.providers.provider {
+            requireFingerprints(coordinates, fingerprints, subject)
+            Map<String, List<String>> found = [:], files = [:]
+            raw.resolvedArtifacts.get().each { artifact ->
+                def id = artifact.id.componentIdentifier
+                String gav = "${id.group}:${id.module}:${id.version}"
+                MessageDigest digest = MessageDigest.getInstance('SHA-256')
+                new DigestInputStream(artifact.file.newInputStream(), digest).withCloseable {
+                    it.transferTo(OutputStream.nullOutputStream())
+                }
+                String hash = digest.digest().encodeHex().toString()
+                found.computeIfAbsent(gav) { [] }.add(hash)
+                files.computeIfAbsent(gav) { [] }.add("${artifact.file.absolutePath}（SHA-256：${hash}）".toString())
+            }
+            coordinates.toSorted().each { gav ->
+                def hashes = found[gav]?.unique()?.sort()
+                def expected = fingerprints[gav]
+                if (hashes != expected) {
+                    String actual = files[gav]?.sort()?.join('\n    ') ?: '未解析到文件'
+                    throw new GradleException("Fairy: ${subject} 的 Maven 制品 ${gav} 与宿主实际使用的制品不一致。\n" +
+                            "  宿主 BAR 记录的 SHA-256：${expected}\n  插件解析到的文件：\n    ${actual}\n" +
+                            '  请使用能解析到宿主同一制品的插件变体，或调整宿主依赖后重新导出 BAR。')
+                }
+            }
+            true
+        })
+        verified.finalizeValueOnRead()
+        project.files(verified.map { jars })
     }
 
     static void install(Configuration actual, Configuration audit, Map<String, String> api, Map<String, String> internal) {
@@ -428,7 +507,7 @@ class FairyRemoteContract {
                 String chain = next.join(' -> ')
                 String privateKey = [requestedKey, selectedKey].find { internal.containsKey(it) }
                 if (privateKey != null && (afterCut || path.size() == 1)) {
-                    throw new GradleException("Fairy: ${name} 的依赖链 ${chain} 命中宿主非 API 依赖 ${internal[privateKey]}；请调整插件依赖，或在宿主显式声明 api 后重新导出 BAR。")
+                    throw new GradleException("Fairy: ${name} 的依赖链 ${chain} 引用了宿主非 API 依赖 ${internal[privateKey]}。请移除该依赖或调整引入它的上游库；仅当宿主确实需要共享该库时，才改用 api 声明并重新导出 BAR。")
                 }
                 String apiKey = [requestedKey, selectedKey].find { api.containsKey(it) }
                 if (apiKey != null) {
@@ -492,7 +571,7 @@ abstract class FairyPluginDexCheck extends DefaultTask {
                 String typeName = new DataInputStream(new ByteArrayInputStream(encoded)).readUTF()
                 String name = typeName.substring(1, typeName.length() - 1)
                 if (host.contains(name)) {
-                    throw new GradleException("Fairy: 插件 DEX 与宿主重复定义 ${name}，不能打包该插件。")
+                    throw new GradleException("Fairy: 插件 DEX ${file} 与宿主重复定义了 ${name}，不能打包该插件。请从插件源码、项目依赖或 JAR/AAR 中移除同名实现，改用宿主提供的类。")
                 }
             }
         }
@@ -502,7 +581,7 @@ abstract class FairyPluginDexCheck extends DefaultTask {
 def applyThemePatch(File patchDir, File resourceDir) {
     def patchFiles = fileTree(patchDir) { include '**/*.xml' }
     if (patchFiles.isEmpty()) {
-        throw new FileNotFoundException("宿主基线缺少主题补丁，请先编译宿主：${patchDir}")
+        throw new FileNotFoundException("Fairy: 无法应用宿主主题：BAR 解包后的 ${patchDir} 没有主题补丁 XML。请检查插件所选的 BAR，并用对应宿主变体重新导出。")
     }
 
     resourceDir.mkdirs()

@@ -1,19 +1,7 @@
-import org.xml.sax.InputSource
-import org.xml.sax.SAXException
-import org.xml.sax.helpers.DefaultHandler
-
-import javax.xml.parsers.ParserConfigurationException
-import javax.xml.parsers.SAXParser
-import javax.xml.parsers.SAXParserFactory
-import javax.xml.transform.OutputKeys
-import javax.xml.transform.sax.SAXTransformerFactory
-import javax.xml.transform.sax.TransformerHandler
-import javax.xml.transform.stream.StreamResult
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.DigestInputStream
 import java.security.MessageDigest
-import java.util.regex.Matcher
 import java.util.regex.Pattern
 
 apply from: buildscript.sourceURI.resolve('minify.gradle')
@@ -42,19 +30,14 @@ class FaiyExt {
 }
 def fairyExtension = extensions.create('fairy', FaiyExt)
 
-android{
-}
-
 File baselineDir
 File baselineBar
-File baselineAttrs
 File selectedBaseline
 String baselineBarName
 def hostInfo = new Properties()
 def baselineAvailable = false
 def linkedDexChecks = [:]
 def modernVariants = [:]
-def pluginResourceIds = [:]
 Map<String, String> variantTaskBuildTypes = [:]
 Map<String, String> publicModules = [:], privateModules = [:]
 Map<String, List<String>> mavenFingerprints = [:]
@@ -72,39 +55,10 @@ def resolveBaseline = { String buildType ->
 
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     modernVariants[variant.name] = variant
-    if (!baselineAvailable) return
-    if (!plugins.hasPlugin('com.android.application')) {
-        // Library packaging merges raw resources; only the APK link consumes compiled patches.
-        File patchRes = new File(baselineDir, 'theme_patch/' + hostInfo.getProperty('host.varDirName') + '/res')
-        variant.sources.res.addStaticSourceDirectory(patchRes.absolutePath)
-        return
-    }
+    if (!baselineAvailable || !plugins.hasPlugin('com.android.application')) return
     String name = variant.name.capitalize()
-    def applicationId = variant.applicationId
-    def attrsFile = layout.buildDirectory.file("intermediates/fairyPluginResourceIds/${variant.dirName}/public_attrs.properties")
-    def prepareAttrs = tasks.register("prepare${name}FairyBaselineAttrs") { task ->
-        task.inputs.file(baselineAttrs).withPathSensitivity(PathSensitivity.NONE)
-        task.inputs.property('applicationId', applicationId)
-        task.outputs.file(attrsFile)
-        task.doLast {
-            String packageName = applicationId.get()
-            project.copy {
-                from baselineAttrs
-                into attrsFile.get().asFile.parentFile
-                filter { String line ->
-                    (packageName + line.substring(line.indexOf(':')))
-                            .replace('public_static_final_host', 'public_static_final_plugin')
-                            .replace('0x7f3', '0x7f0')
-                            .replace('0x7f4', '0x7f1')
-                }
-            }
-        }
-    }
-    pluginResourceIds[variant.name] = [file: attrsFile, producer: prepareAttrs]
-    variant.androidResources.aaptAdditionalParameters.addAll(attrsFile.map { attrs ->
-        ['-I', baselineBar.absolutePath, '--package-id', '0x7f', '--allow-reserved-package-id',
-         '--stable-ids', attrs.asFile.absolutePath]
-    })
+    variant.androidResources.aaptAdditionalParameters.addAll(
+            ['-I', baselineBar.absolutePath, '--package-id', '0x6f', '--allow-reserved-package-id'])
     fairyApkVerifier?.call(variant, baselineBar, baselineBarName)
     def loader = androidComponents.class.classLoader
     def dexType = loader.loadClass('com.android.build.gradle.internal.scope.InternalMultipleArtifactType$DEX').getField('INSTANCE').get(null)
@@ -146,7 +100,6 @@ androidComponents.finalizeDsl { dsl ->
     }
     baselineDir = new File(projectDir, ".gradle/fairy/baselinePatch/${selectedBuildType ?: 'unspecified'}")
     baselineBar = new File(baselineDir, 'host.bar')
-    baselineAttrs = new File(baselineDir, 'public_attrs.properties')
 
     File selected = selectedBuildType == null
             ? buildTypes.reverse().findResult(resolveBaseline)
@@ -189,11 +142,17 @@ androidComponents.finalizeDsl { dsl ->
 }
 
 gradle.taskGraph.whenReady { graph ->
-    def buildTypes = graph.allTasks.findAll { it.project == project }
-            .collect { variantTaskBuildTypes[it.name] }.findAll { it != null }.toSet().sort()
+    def projectTasks = graph.allTasks.findAll { it.project == project }
+    def buildTypes = projectTasks.collect { variantTaskBuildTypes[it.name] }
+            .findAll { it != null }.toSet().sort()
     if (buildTypes.isEmpty()) return
 
-    def bars = buildTypes.collectEntries { [(it): resolveBaseline(it)] }.findAll { type, bar -> bar != null }
+    def bars = buildTypes.collectEntries { [(it): resolveBaseline(it)] }
+    def missing = bars.findAll { type, bar -> bar == null }.keySet()
+    if (plugins.hasPlugin('com.android.application') && missing) {
+        throw new GradleException("Fairy: 非独立插件 ${project.path} 缺少 ${missing.join(', ')} 的宿主 BAR。请先导出宿主 BAR，并为相应 buildType 配置 baselinePatch。")
+    }
+    bars = bars.findAll { type, bar -> bar != null }
     if (bars.isEmpty()) return
     File expected = bars.values().iterator().next()
     def details = bars.collect { type, bar -> "  - ${type}: ${bar.absolutePath}" }.join('\n')
@@ -208,18 +167,15 @@ gradle.taskGraph.whenReady { graph ->
 
 afterEvaluate {
     def isApplicationModule = getPlugins().hasPlugin("com.android.application")
-
-    def moduleVariants = isApplicationModule ? android.applicationVariants : android.libraryVariants
-    for (legacyVariant in moduleVariants) {
-        def variant = modernVariants[legacyVariant.name]
+    for (variant in modernVariants.values()) {
         def varName = variant.name
         def taskSuffix = varName.capitalize()
-        def baselineTaskNames = [legacyVariant.preBuildProvider.name, legacyVariant.mergeResourcesProvider.name]
+        def preBuild = tasks.named("pre${taskSuffix}Build")
+        def mergeResources = tasks.named(isApplicationModule ? "merge${taskSuffix}Resources" : "package${taskSuffix}Resources")
+        def baselineTaskNames = [preBuild.name, mergeResources.name]
         if (isApplicationModule) {
             baselineTaskNames.addAll(["process${taskSuffix}Resources", "process${taskSuffix}Manifest",
                                       "verify${taskSuffix}FairyDex", "verify${taskSuffix}FairyApk"])
-        } else {
-            baselineTaskNames.add("package${taskSuffix}Resources")
         }
         baselineTaskNames.each { variantTaskBuildTypes[it.toString()] = variant.buildType }
         def runtime = variant.runtimeConfiguration
@@ -259,7 +215,7 @@ afterEvaluate {
                     FairyRemoteContract.resolveJars(project, runtime, publicModules.values(), mavenFingerprints, baselineBarName)))
 
             def coordinates = publicModules.values().toList().sort()
-            legacyVariant.getPreBuildProvider().configure {
+            preBuild.configure {
                 doLast {
                     def summary = "[Fairy] 插件 ${varName} 已根据宿主 BAR ${baselineBarName} 自动配置 ${coordinates.size()} 项 Maven 编译期依赖。"
                     logger.lifecycle(coordinates ? summary + '可直接 import，无需重复声明，不会打入插件 APK。\n' +
@@ -269,14 +225,7 @@ afterEvaluate {
         }
 
         if (isApplicationModule) {
-            legacyVariant.getMergeResourcesProvider().configure { mergeTask ->
-                mergeTask.inputs.file(baselineBar)
-                mergeTask.doLast {
-                    File patchDir = new File(baselineDir, 'theme_patch/' + hostInfo.getProperty('host.varDirName'))
-                    applyThemePatch(patchDir, mergeTask.outputDir.get().asFile)
-                }
-            }
-            legacyVariant.getPreBuildProvider().configure {
+            preBuild.configure {
                 it.doLast {
                     if (runtime.canBeResolved) {
                         TreeSet hashSet = new TreeSet()
@@ -309,7 +258,7 @@ afterEvaluate {
                     }
                 }
             }
-            legacyVariant.javaCompileProvider.configure { finalizedBy compileJarTask }
+            tasks.named("compile${taskSuffix}JavaWithJavac").configure { finalizedBy compileJarTask }
             def updateManifest = { manifestTask, boolean requireHostVersion ->
                 def hostVersionName = project.ext.getProperty("host.versionName")
                 def hostVersionCode = project.ext.getProperty("host.versionCode")
@@ -356,11 +305,6 @@ afterEvaluate {
 
             tasks.named("process${varName.capitalize()}Resources").configure { linkTask ->
                 linkTask.inputs.file(baselineBar).withPropertyName('fairyHostBar')
-                def resourceIds = pluginResourceIds[varName]
-                if (resourceIds != null) {
-                    linkTask.dependsOn(resourceIds.producer)
-                    linkTask.inputs.file(resourceIds.file).withPropertyName('fairyPluginResourceIds')
-                }
             }
             def dexCheck = linkedDexChecks[varName]
             if (dexCheck != null) {
@@ -576,285 +520,4 @@ abstract class FairyPluginDexCheck extends DefaultTask {
             }
         }
     }
-}
-
-def applyThemePatch(File patchDir, File resourceDir) {
-    def patchFiles = fileTree(patchDir) { include '**/*.xml' }
-    if (patchFiles.isEmpty()) {
-        throw new FileNotFoundException("Fairy: 无法应用宿主主题：BAR 解包后的 ${patchDir} 没有主题补丁 XML。请检查插件所选的 BAR，并用对应宿主变体重新导出。")
-    }
-
-    resourceDir.mkdirs()
-    project.delete(fileTree(resourceDir) { include 'values*_patch_values*.arsc.flat' })
-    File buildToolsDir = new File(android.getAdbExecutable().parentFile.parentFile, "build-tools/${android.buildToolsVersion}")
-    File aapt2 = new File(buildToolsDir, System.getProperty('os.name').startsWith('Windows') ? 'aapt2.exe' : 'aapt2')
-    patchFiles.each { File patchFile ->
-        project.exec {
-            commandLine aapt2.absolutePath, 'compile', '-o', resourceDir.absolutePath, patchFile.absolutePath
-        }
-    }
-}
-
-public class StyleProcessor extends DefaultHandler {
-
-    File destFile;
-    Stack<Node> stack = new Stack<Node>();
-    TransformerHandler outXmlHandler;
-
-    SortedMap<String, ArrayList<String>> attrList = new TreeMap<String, ArrayList<String>>();
-    HashSet<String> attrSets = new HashSet<String>();
-
-    HashMap<String, String> enumItemList = new HashMap<String, String>();
-
-    HashMap<String, HashMap<String, String>> attrFlagMap = new HashMap<String, HashMap<String, String>>();
-
-    public StyleProcessor(File destFile) {
-        this.destFile = destFile;
-
-        SAXTransformerFactory factory = (SAXTransformerFactory)SAXTransformerFactory.newInstance();
-        outXmlHandler = factory.newTransformerHandler();
-
-    }
-
-    public static StyleProcessor fixDeclareStyle(File srcFile, File destFile) {
-        try {
-            SAXParser saxParser = SAXParserFactory.newInstance().newSAXParser();
-            StyleProcessor processor = new StyleProcessor(destFile);
-            BufferedReader br=new BufferedReader(new InputStreamReader(new FileInputStream(srcFile), "UTF-8"));
-            InputSource inputSource = new InputSource(br)
-            saxParser.parse(inputSource, processor);
-            return processor;
-        } catch (ParserConfigurationException e) {
-            System.out.println(e.getMessage());
-        } catch (SAXException e) {
-            System.out.println(e.getMessage());
-        } catch (FileNotFoundException e) {
-            System.out.println(e.getMessage());
-        } catch (IOException e) {
-            System.out.println(e.getMessage());
-        }
-        return null;
-    }
-
-    ////////////////
-    ////////////////
-    ////////////////
-
-    public void startDocument() throws SAXException {
-        try {
-            javax.xml.transform.Transformer transformer = outXmlHandler.getTransformer();     // 设置xml属性
-            transformer.setOutputProperty(OutputKeys.INDENT, "yes");
-            transformer.setOutputProperty(OutputKeys.ENCODING, "utf-8");
-            transformer.setOutputProperty(OutputKeys.VERSION, "1.0");
-            outXmlHandler.setResult(new StreamResult(new OutputStreamWriter(new FileOutputStream(destFile), "UTF-8")));
-            char[] common = new String("\n AUTO-GENERATED FILE.  DO NOT MODIFY \n").toCharArray();
-            outXmlHandler.comment(common, 0, common.length);
-        } catch (FileNotFoundException e) {
-            e.printStackTrace();
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public void startElement(String uri, String localName, String qName, org.xml.sax.Attributes attributes) throws SAXException {
-
-        boolean skip = false;
-        if (!qName.equals("declare-styleable")) {
-            String space = "\n";
-            for (int i = 0; i < stack.size(); i++) {
-                space = space + "    ";
-            }
-            String tag = space + "<" + qName;
-            for (int i = 0; i < attributes.getLength(); i++) {
-                tag = tag + " " + attributes.getQName(i) + "=\""+ attributes.getValue(i) + "\"";
-            }
-            tag = tag + ">";
-
-            if (qName.equals("attr") && stack.size() == 2) {
-                String parentDecalreStyleName = attrList.lastKey();
-                attrList.get(parentDecalreStyleName).add(attributes.getValue("name"));
-            }
-
-            if (qName.equals("enum") && stack.size() == 3) {
-
-                Node n3 = stack.get(2);
-                String attr = n3.name;
-
-                String regx = ":" + attr + "\\s*=\\s*\"" + attributes.getValue("name") + "\"";
-                String regValue = ":" + attr + "=\"" + attributes.getValue("value") + "\"";
-                println "prepare enum att regx " + regx + "-->" + regValue + " enumItemList size = " + enumItemList.size();
-                enumItemList.put(regx, regValue)
-
-            }
-
-            if (qName.endsWith("flag") && stack.size() == 3) {
-
-                Node n3 = stack.get(2);
-                String attr = n3.name;
-
-                String flagName = attributes.getValue("name");
-                String flagValue = attributes.getValue("value");
-
-                HashMap<String, String> item = attrFlagMap.get(attr);
-                if (item == null) {
-                    item = new HashMap<String, String>();
-                    attrFlagMap.put(attr, item)
-                }
-
-                println "collect attr flag " + attr + "={" + flagName + "=" + flagValue + "}"
-
-                item.put(flagName, flagValue);
-            }
-
-            if (qName.equals("attr")) {
-                if (!attrSets.contains(attributes.getValue("name"))) {
-                    attrSets.add(attributes.getValue("name"));
-                    try {
-                        outXmlHandler.startElement(uri, localName, qName, attributes)
-                    } catch (IOException e) {
-                        e.printStackTrace();
-                    }
-                } else {
-                    skip = true;
-                }
-            } else {
-                try {
-                    outXmlHandler.startElement(uri, localName, qName, attributes)
-                } catch (IOException e) {
-                    e.printStackTrace();
-                }
-            }
-        } else {
-            //declare-styleable的name属性
-            attrList.put(attributes.getValue("name"), new ArrayList<String>());
-        }
-
-        if (!stack.empty()) {
-            Node top = stack.peek();
-            top.hasChild = true;
-        }
-        stack.add(new Node(attributes.getValue("name"), false, skip));
-    }
-
-    public void endElement(String uri, String localName, String qName) throws SAXException {
-
-        Node node = stack.pop();
-        if (node.skip) {
-            return;
-        }
-
-        if (!qName.equals("declare-styleable")) {
-            String space = "";
-            if (node.hasChild) {
-                space = "\n";
-                for (int i = 0; i < stack.size(); i++) {
-                    space = space + "    ";
-                }
-            }
-            try {
-                outXmlHandler.endElement(uri, localName, qName)
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-        }
-
-    }
-
-    public void characters(char[] ch, int start, int length) throws SAXException {
-        Node node = stack.peek();
-        if (node.skip) {
-            return;
-        }
-
-        try {
-            outXmlHandler.characters(ch, start, length)
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
-
-    }
-
-    public void endDocument() throws SAXException {
-        try {
-            outXmlHandler.endDocument();
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static class Node {
-        String name = null;
-        boolean hasChild = false;
-        boolean skip = false;
-
-        public Node(String name, boolean hasChild, boolean skip) {
-            this.name = name;
-            this.hasChild = hasChild;
-            this.skip = skip;
-        }
-    }
-
-    public static String fixAttrFlag(final String xmlText, HashMap<String, HashMap<String, String>> attrFlagMap) {
-
-        String localText = xmlText;
-
-        Iterator<Map.Entry<String, HashMap<String, String>>> flagItr = attrFlagMap.entrySet().iterator();
-
-        while (flagItr.hasNext()) {
-            Map.Entry<String, HashMap<String, String>> entry = flagItr.next();
-
-            HashMap<String, String> flagValueMap = entry.getValue();
-            String attrName = entry.getKey();
-
-            String regx = ":" + attrName + "\\s*=\\s*\".+?\"";
-
-            Matcher matcher = Pattern.compile(regx).matcher(localText);
-
-            HashMap<String, String> flagsMap = new HashMap<String, String>();
-
-            while(matcher.find()) {
-
-                String text0 = matcher.group(0);
-
-                String flagValue = text0.split("=")[1].trim().replaceAll("\"", "");
-                String[] flags = flagValue.split("\\|");
-
-                Integer flagIntValue = null;
-                for(String flag: flags) {
-
-                    String intFlag = flagValueMap.get(flag);
-                    int definedValue;
-                    if (intFlag.startsWith("0x")) {
-                        //16进制
-                        definedValue = Integer.valueOf(intFlag.substring(2), 16);
-                    } else {
-                        //10进制
-                        definedValue = Integer.valueOf(intFlag);
-                    }
-
-                    if (flagIntValue == null) {
-                        flagIntValue = definedValue;
-                    } else {
-                        flagIntValue = flagIntValue | definedValue;
-                    }
-                }
-
-                String text0ed = ":" + attrName + "=\"" + flagIntValue + "\"";
-                text0 = text0.replaceAll("\\|", "\\\\|");//正则转义
-
-                println "prepare enum att regx " + attrName + ", " + text0 + " --> " + text0ed
-
-                flagsMap.put(text0, text0ed);
-            }
-
-            Iterator<Map.Entry<String, String>> iterator = flagsMap.entrySet().iterator();
-            while(iterator.hasNext()) {
-                Map.Entry<String, String> stringEntry = iterator.next();
-                localText = localText.replaceAll(stringEntry.getKey(), stringEntry.getValue());
-            }
-        }
-
-        return localText;
-    }
-
 }

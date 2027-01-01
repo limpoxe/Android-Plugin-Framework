@@ -1,10 +1,9 @@
-import org.xml.sax.Attributes
-import org.xml.sax.SAXException
-import org.xml.sax.helpers.DefaultHandler
+import groovy.xml.XmlSlurper
+import org.gradle.api.tasks.options.Option
 
-import javax.xml.parsers.ParserConfigurationException
-import javax.xml.parsers.SAXParser
-import javax.xml.parsers.SAXParserFactory
+import javax.inject.Inject
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
@@ -21,18 +20,11 @@ configurations {
 def innerPluginApkList = []
 
 class FaiyExt {
-    //可选配置，用于指定插件进程名。
-    //不设置即使用默认的独立进程(:plugin)
-    //设置为空串或者null即是和宿主同进程
-    private String pluginProcess = ":plugin"
+    // 空串或 null 表示沿用宿主进程，而不是默认的独立进程。
+    private String pluginProcess = ':plugin'
 
-    //指定当前宿主版本与哪些历史宿主版本兼容, 用于指定插件版本跨宿主版本。默认是自己与自己兼容，也即插件不能跨宿主版本
-    //例如：
-    // 宿主版本v1，插件版本v1.1, v1.2
-    // 宿主版本v2，插件版本v2.1, v2.1
-    // 默认插件不能跨宿主版本，也就是说插件版本v1.1, v1.2只能在宿主版本v1上运行，而插件版本v2.1, v2.2只能在宿主版本v2上运行
-    //若在发布宿主版本v2时，同时指定这个版本与宿主v1版本兼容，则插件版本v1.1, v1.2也可以在宿主版本v2上运行
-    //此功能请谨慎使用，否则可能引起插件崩溃
+    // 仅声明版本兼容性，不保证旧插件的二进制兼容性。
+    // 用英文逗号分隔的字符串，每项填写插件所要求的完整宿主 versionName
     private String compatibleWithHostVersion = null
 
     public String getPluginProcess() {
@@ -52,9 +44,12 @@ class FaiyExt {
     }
 
     public void setModulesShouldBeKept(List<String> modules) {
-        if (modules) throw new GradleException("Fairy: 宿主不再支持 fairy.modulesShouldBeKept = ${modules}。请移除此配置，在宿主 dependencies 中用 api 声明要共享的库，再导出 BAR。")
+        if (modules) {
+            throw new GradleException("Fairy: 宿主不再支持 fairy.modulesShouldBeKept = ${modules}。请移除此配置，在宿主 dependencies 中用 api 声明要共享的库，再导出 BAR。")
+        }
     }
 }
+
 def fairyExtension = extensions.create('fairy', FaiyExt)
 
 def previousBarPath = providers.gradleProperty('fairyPreviousBar').orNull
@@ -87,13 +82,16 @@ def preparePreviousIds = previousBar == null ? null : tasks.register('prepareFai
 
 def minifiedHostVariants = [:]
 def hostExports = [:]
-def modernVariants = [:]
+def hostVariants = [:]
 def hostResourceIds = [:]
+def resourceOverlays = [:]
+def resourcePublication = objects.newInstance(FairyHostResourcePublication)
 // Applied scripts do not inherit the consuming build's AGP compilation classpath.
 def agpLoader = androidComponents.class.classLoader
 def scopedClasses = agpLoader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
 def scope = agpLoader.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope')
 def projectClassesScope = scope.getField('PROJECT').get(null)
+def apkArtifact = agpLoader.loadClass('com.android.build.api.artifact.SingleArtifact$APK').getField('INSTANCE').get(null)
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     String name = variant.name
     if (variant.shrinkResources) {
@@ -112,7 +110,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     variant.androidResources.aaptAdditionalParameters.addAll(idsFile.map { ids ->
         ['--stable-ids', ids.asFile.absolutePath]
     })
-    modernVariants[name] = variant
+    hostVariants[name] = variant
     def runtime = variant.runtimeConfiguration
     def artifacts = runtime.incoming.artifactView {
         attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'android-classes-jar')
@@ -154,24 +152,29 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     variant.artifacts.forScope(projectClassesScope).use(exported).toGet(scopedClasses, { it.jars }, { it.dirs })
     hostExports[name] = exported
     if (variant.isMinifyEnabled()) {
-        if (fairyMinify == null) throw new GradleException("Fairy: 宿主变体 ${name} 已开启混淆，但未加载 Fairy 混淆支持。请使用同一版本的 host.gradle 和 minify.gradle。")
+        if (fairyMinify == null) {
+            throw new GradleException("Fairy: 宿主变体 ${name} 已开启混淆，但未加载 Fairy 混淆支持。请使用同一版本的 host.gradle 和 minify.gradle。")
+        }
         minifiedHostVariants[name] = fairyMinify.prepareHost(variant, exported, FairyHostDependencies)
     }
+
+    def overlay = layout.buildDirectory.file("intermediates/fairyResourceExports/${variant.dirName}/values_fairy_public.arsc.flat")
+    resourceOverlays[name] = overlay
+    variant.androidResources.aaptAdditionalParameters.addAll(overlay.map { ['-R', it.asFile.absolutePath] })
 }
 
 afterEvaluate {
-
-    //收集需要内置的插件文件地址
     configurations.innerPlugin.files.each { file ->
         innerPluginApkList << file.absolutePath
     }
+    def sdkDirectory = androidComponents.sdkComponents.sdkDirectory
+    String buildToolsVersion = android.buildToolsVersion
 
-    for (legacyVariant in android.applicationVariants) {
-        def variant = modernVariants[legacyVariant.name]
+    for (variant in hostVariants.values()) {
         def varName = variant.name
         def buildTypeName = variant.buildType
         def flavorName = variant.flavorName
-        def varDirName = legacyVariant.dirName
+        def varDirName = variant.dirName
         def baselineOutputs = layout.buildDirectory.dir("intermediates/fairyBaseline/${varDirName}")
         def exported = hostExports[varName]
         def hostInfoFile = baselineOutputs.map { it.file('HostInfo.prop') }
@@ -181,25 +184,8 @@ afterEvaluate {
 
         println 'Check Env : variant=' + varName +  ", buildTypeName=" + buildTypeName + ", flavorName=" + flavorName + ", varDirName=" + varDirName
 
-        legacyVariant.getMergeResourcesProvider().configure { mergeTask ->
-            def patchDir = layout.buildDirectory.dir("outputs/theme_patch/${varDirName}")
-            // AGP 的 merged.dir 只保留本轮重写的 values，未编译资源输出才保存完整合并结果。
-            def mergedResources = mergeTask.mergedNotCompiledResourcesOutputDirectory
-            mergedResources.set(layout.buildDirectory.dir("intermediates/fairyThemeMergedResources/${varDirName}"))
-            mergeTask.inputs.property('fairyHostApplicationId', applicationId)
-            mergeTask.outputs.dir(patchDir)
-            mergeTask.doLast {
-                println '生成一份主题patch包，编译非独立插件时需要此包'
-
-                File output = patchDir.get().asFile
-                project.delete(output)
-                output.mkdirs()
-                createThemePatch(mergedResources.get().asFile, applicationId.get(), output)
-            }
-        }
-
         // 继续在合并后覆盖；generated assets 会经过 AGP 的过滤和优先级规则。
-        legacyVariant.getMergeAssetsProvider().configure { mergeAssets ->
+        tasks.named("merge${varName.capitalize()}Assets").configure { mergeAssets ->
             mergeAssets.setOnlyIf { true }
             mergeAssets.outputs.upToDateWhen { false }
             mergeAssets.doLast {
@@ -242,34 +228,22 @@ afterEvaluate {
             fileTree(manifestTask.multiApkManifestOutputDirectory).include("**/AndroidManifest.xml").each { manifestFile ->
                 println '正在检查Manifest中的插件配置是否正确' + manifestFile.absolutePath
 
-                def originManifestContent = manifestFile.getText('UTF-8')
-                if (originManifestContent.contains("{applicationId}")) {
+                def manifestContent = manifestFile.getText('UTF-8')
+                if (manifestContent.contains('{applicationId}')) {
                     throw new Exception("Fairy: 宿主变体 ${varName} 的 Manifest 中仍有未替换的 {applicationId}。请检查宿主 android.defaultConfig.applicationId 和 Manifest 的占位符写法。")
                 }
 
-                //指定插件进程名，设置为空串或者null即是和宿主同进程
-                //不设置即使用默认进程(:plugin)
-                if (!":plugin".equals(pluginProcessName)) {
-                    def customPluginProcessName = "";
-                    if (pluginProcessName != null) {
-                        customPluginProcessName = "android:process=\"" + pluginProcessName + "\""
-                    }
-                    println '正在设置插件进程配置：' + customPluginProcessName
-                    def modifyedManifestContent = originManifestContent.replaceAll("android:process=\":plugin\"", customPluginProcessName)
-                    manifestFile.write(modifyedManifestContent, 'UTF-8')
+                if (!':plugin'.equals(pluginProcessName)) {
+                    String processAttribute = pluginProcessName ? "android:process=\"${pluginProcessName}\"" : ''
+                    println '正在设置插件进程配置：' + processAttribute
+                    manifestFile.write(manifestContent.replace('android:process=":plugin"', processAttribute), 'UTF-8')
                 }
 
-                //指定当前宿主版本与哪些历史宿主版本兼容, 用于指定插件版本跨宿主版本。默认是自己与自己兼容，也即插件不能跨宿主版本
-                //例如：
-                // 宿主版本v1，插件版本v1.1, v1.2
-                // 宿主版本v2，插件版本v2.1, v2.1
-                // 默认插件不能跨宿主版本，也就是说插件版本v1.1, v1.2只能在宿主版本v1上运行，而插件版本v2.1, v2.2只能在宿主版本v2上运行
-                //若在发布宿主版本v2时，同时指定这个版本与宿主v1版本兼容，则插件版本v1.1, v1.2也可以在宿主版本v2上运行
-                //此功能请谨慎使用，否则可能引起插件崩溃
-                if(compatibleWithHostVersion != null) {
-                    originManifestContent = manifestFile.getText('UTF-8')
-                    def modifyedManifestContent = originManifestContent.replaceAll("fairy_compatibleWithHostVersion_NOT_SET", compatibleWithHostVersion.trim())
-                    manifestFile.write(modifyedManifestContent, 'UTF-8')
+                if (compatibleWithHostVersion != null) {
+                    manifestContent = manifestFile.getText('UTF-8')
+                    def updatedManifest = manifestContent.replaceAll(
+                            'fairy_compatibleWithHostVersion_NOT_SET', compatibleWithHostVersion.trim())
+                    manifestFile.write(updatedManifest, 'UTF-8')
                 }
             }
         }
@@ -291,35 +265,46 @@ afterEvaluate {
             def resourceIds = hostResourceIds[varName]
             linkTask.dependsOn(resourceIds.producer)
             linkTask.inputs.file(resourceIds.file).withPropertyName('fairyHostResourceIds')
-            if (previousBar != null) {
-                linkTask.doFirst {
-                    String packageName = applicationId.get()
-                    if (!resourceIds.file.get().asFile.readLines('UTF-8').any { it.startsWith(packageName + ':') }) {
-                        throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的资源 ID 表中没有 ${packageName} 的记录。请传入该 applicationId 对应的上一版 BAR，并核对 flavor 或 applicationIdSuffix。")
+            def overlay = resourceOverlays[varName]
+            // The AGP link action can clean declared outputs after doFirst.
+            linkTask.localState.register(overlay)
+            Map discoveryEntries
+            linkTask.doFirst {
+                String packageName = applicationId.get()
+                if (previousBar != null) {
+                    String prefix = packageName + ':'
+                    // AAPT2 records macro and styleable IDs even though neither has a runtime table entry.
+                    def packageEntries = resourceIds.file.get().asFile.readLines('UTF-8').findAll {
+                        it.startsWith(prefix) && !it.startsWith(prefix + 'macro/') && !it.startsWith(prefix + 'styleable/')
+                    }
+                    if (!packageEntries) {
+                        throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的资源 ID 表中没有 ${packageName} 的真实资源记录。请核对 flavor 或 applicationIdSuffix，并传入对应的上一版 BAR。")
+                    }
+                    def wrong = packageEntries.find { line ->
+                        def id = line.substring(prefix.length()) =~ /^[^\s=\/]+\/[^\s=]+\s*=\s*(?i:0x([0-9a-f]{8}))\s*$/
+                        !id.matches() || Long.parseLong(id.group(1), 16) < 0x7f300000L
+                    }
+                    if (wrong) {
+                        throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的 ${packageName} 资源 ID 必须是大于等于 0x7f300000 的 32 位十六进制值（${wrong}）。请移除 -PfairyPreviousBar，重新导出宿主 BAR 后再复用 ID。")
                     }
                 }
+                def manifestDir = linkTask.aaptFriendlyManifestFiles.orElse(linkTask.manifestFiles)
+                def manifest = primaryHostOutput(builtArtifactsLoader.load(manifestDir.get()), varName, 'AAPT2 Manifest')
+                discoveryEntries = resourcePublication.prepare(linkTask, agpLoader, manifest.path.toFile(), packageName, overlay.get().asFile)
             }
-            linkTask.outputs.files(['generated_exported_all_resouces.properties', 'public_attrs.properties', 'resources.ap_'].collect {
+            linkTask.outputs.files(['generated_exported_all_resouces.properties', 'resources.ap_'].collect {
                 baselineOutputs.map { dir -> dir.file(it) }
             })
             linkTask.doLast {
+                def linked = builtArtifactsLoader.load(linkTask.linkedResourcesOutputDir.get())
+                def primary = primaryHostOutput(linked, varName, 'AAPT2')
+                resourcePublication.verify(linkTask, primary.path.toFile(), applicationId.get(), discoveryEntries)
                 File stableIds = linkTask.stableIdsOutputFileProperty.get().asFile
                 project.copy {
                     from stableIds
                     into baselineOutputs
                     rename { 'generated_exported_all_resouces.properties' }
                 }
-                project.copy {
-                    from stableIds
-                    into baselineOutputs
-                    rename { 'public_attrs.properties' }
-                    filter { String line ->
-                        (line.contains(':attr/') || line.contains('public_static_final_host')) ? line : null
-                    }
-                }
-
-                def linked = builtArtifactsLoader.load(linkTask.linkedResourcesOutputDir.get())
-                def primary = primaryHostOutput(linked, varName, 'AAPT2')
                 project.copy {
                     from primary.path.toFile()
                     into baselineOutputs
@@ -328,45 +313,72 @@ afterEvaluate {
             }
         }
 
-        def compileJarTask = tasks.named("bundle${varName.capitalize()}ClassesToCompileJar")
-        compileJarTask.configure { jarTask ->
-            def exportedJar = layout.buildDirectory.file("outputs/${project.name}-${varName}.jar")
-            jarTask.outputs.file(exportedJar)
-            jarTask.doLast {
-                project.copy {
-                    from jarTask.outputJar
-                    into exportedJar.get().asFile.parentFile
-                    rename { exportedJar.get().asFile.name }
-                }
-            }
-        }
-        legacyVariant.javaCompileProvider.configure { finalizedBy compileJarTask }
-
         def minified = minifiedHostVariants[varName]
         def attachHostAbi = minified == null ? null : fairyMinify.publishHost(varName, exported, minified)
 
-        //将宿主编译产物作为基线包存档，这样可以使插件脱离宿主工程独立编译
         def assembleTask = tasks.named("assemble${varName.capitalize()}")
-        def baselineVersion = android.defaultConfig.versionName
-        def barTask = tasks.register("makeHostBaseLine${varName.capitalize()}", Zip) { Zip bar ->
-            dependsOn assembleTask, compileJarTask
-            archiveExtension = "bar" //Baseline Application Resource
-            archiveBaseName = 'host'
-            archiveVersion = baselineVersion
-            archiveClassifier = "${varName.capitalize()}"
+        def apkDirectory = variant.artifacts.get(apkArtifact)
+        def apkFiles = apkDirectory.map { dir ->
+            def apks = builtArtifactsLoader.load(dir)
+            primaryHostOutput(apks, varName, 'APK')
+            def root = dir.asFile.toPath()
+            def paths = apks.elements.collect { root.relativize(it.path).toString().replace(File.separator, '/') } as Set
+            paths.add('output-metadata.json')
+            project.fileTree(dir.asFile).matching { include { entry -> paths.contains(entry.path) } }
+        }
+        def bundleBar = tasks.register("bundle${varName.capitalize()}FairyHostBar", Zip) { Zip bar ->
+            dependsOn assembleTask
+            archiveFileName.set('host.bar')
+            destinationDirectory.set(layout.buildDirectory.dir("intermediates/fairyHostBar/${varDirName}"))
             from zipTree(baselineOutputs.map { it.file('resources.ap_') })
-            from(baselineOutputs) {
-                exclude 'resources.ap_', 'host_classes.jar', 'host_dependencies.gradle', 'fairy-dependencies/**'
-            }
+            from(hostInfoFile)
+            from(baselineOutputs.map { it.file('generated_exported_all_resouces.properties') })
             from(hostClassesFile)
             from(exported.flatMap { it.contract }) { into 'fairy-dependencies' }
-            from(layout.buildDirectory.dir('outputs')) {
-                exclude '*.ap_', 'HostInfo.prop', 'host_classes.jar', 'host_dependencies.gradle',
-                        'generated_exported_all_resouces.properties', 'public_attrs.properties', 'public_ids.properties',
-                        'mapping/**', 'minifyWithR8/**', 'fairy-dependencies/**'
-            }
+            from(apkFiles) { into "apk/${varDirName}" }
             attachHostAbi?.call(bar)
-            destinationDirectory.set(layout.buildDirectory.dir('distributions'))
+        }
+        def stagedBar = bundleBar.flatMap { it.archiveFile }
+        tasks.register("embed${varName.capitalize()}FairyPlugins", FairyEmbedPlugins) {
+            group = 'fairy'
+            description = "Embed one plugin APK into a ${varName} host APK in place without rebuilding the host."
+            toolsDir.set(sdkDirectory.map { it.dir("build-tools/${buildToolsVersion}") })
+            def config = android.buildTypes.getByName(buildTypeName).signingConfig ?:
+                    variant.productFlavors.findResult { android.productFlavors.getByName(it.second).signingConfig } ?:
+                    android.defaultConfig.signingConfig
+            signing = config == null ? [:] : [storeFile: config.storeFile, storeType: config.storeType,
+                    keyAlias: config.keyAlias, storePassword: config.storePassword, keyPassword: config.keyPassword]
+            v4Signing = variant.signingConfig?.enableV4Signing?.getOrElse(false) ?: false
+            notCompatibleWithConfigurationCache('Do not persist signing credentials in the configuration cache')
+            doNotTrackState('The host APK is updated in place')
+        }
+        def distributions = layout.buildDirectory.dir('distributions')
+        def barTask = tasks.register("makeHostBaseLine${varName.capitalize()}") {
+            inputs.file(stagedBar)
+            inputs.file(hostInfoFile)
+            doLast {
+                def info = new Properties()
+                hostInfoFile.get().asFile.withInputStream { info.load(it) }
+                // HostInfo keeps the XML spelling so the plugin can insert it into its Manifest.
+                String escaped = info.getProperty('host.versionName')
+                String version = new XmlSlurper().parseText('<version name="' + escaped + '"/>').@name.text()
+                String safeVersion = version.replaceAll(/[\\\/:*?"<>|%\p{Cntrl}]/) { ch ->
+                    String.format('%%%02X', (int) ch.charAt(0))
+                }
+                String filename = "host${safeVersion ? '-' + safeVersion : ''}-${varName.capitalize()}.bar"
+                def dir = Files.createDirectories(distributions.get().asFile.toPath())
+                def source = stagedBar.get().asFile.toPath()
+                def target = dir.resolve(filename)
+                if (!Files.isRegularFile(target) || Files.mismatch(source, target) != -1) {
+                    def temp = Files.createTempFile(dir, 'host-', '.tmp')
+                    try {
+                        Files.copy(source, temp, StandardCopyOption.REPLACE_EXISTING)
+                        Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    } finally {
+                        Files.deleteIfExists(temp)
+                    }
+                }
+            }
         }
 
         def apiIndex = exported.flatMap { it.contract.file('api.tsv') }
@@ -392,6 +404,204 @@ afterEvaluate {
     }
 }
 
+abstract class FairyEmbedPlugins extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NAME_ONLY) abstract RegularFileProperty getHostApk()
+    @InputFile @PathSensitive(PathSensitivity.NAME_ONLY) abstract RegularFileProperty getPluginApk()
+    @Internal abstract DirectoryProperty getToolsDir()
+    @Internal Map signing
+    @Internal boolean v4Signing
+    @Inject abstract ExecOperations getExecOperations()
+    @Inject abstract FileSystemOperations getFileSystemOperations()
+
+    @Option(option = 'host-apk', description = 'Host APK to update in place (absolute or relative to the root project).')
+    void setHostApkPath(String value) { hostApk.fileValue(project.rootProject.file(value)) }
+
+    @Option(option = 'plugin-apk', description = 'Plugin APK path (absolute or relative to the root project).')
+    void setPluginApkPath(String value) { pluginApk.fileValue(project.rootProject.file(value)) }
+
+    @TaskAction
+    void embed() {
+        if (!signing.storeFile?.isFile() || !signing.keyAlias || signing.storePassword == null || signing.keyPassword == null) {
+            throw new GradleException("Fairy: ${path} 需要配置原宿主的 APK 签名密钥。")
+        }
+        File host = hostApk.get().asFile
+        File plugin = pluginApk.get().asFile
+        if (![host, plugin].every { it.name ==~ /[^\/\\:\p{Cntrl}]+\.apk/ } ||
+                Files.isSameFile(host.toPath(), plugin.toPath())) {
+            throw new GradleException('Fairy: --host-apk 和 --plugin-apk 必须是不同的 APK。')
+        }
+        File work = Files.createTempDirectory(host.parentFile.toPath(), 'embed-').toFile()
+        try {
+            String asset = "assets/${plugin.name}"
+            File stagedPlugin = new File(work, asset)
+            stagedPlugin.parentFile.mkdirs()
+            Files.copy(plugin.toPath(), stagedPlugin.toPath())
+            File apk = new File(work, 'host.apk')
+            Files.copy(host.toPath(), apk.toPath())
+            def original = signature(apk, work)
+            if (new ZipFile(apk).withCloseable { it.getEntry(asset) != null }) {
+                runTool(work, 'aapt', ['remove', apk.absolutePath, asset])
+            }
+            runTool(work, 'aapt', ['add', apk.absolutePath, asset])
+
+            File aligned = new File(work, 'aligned.apk')
+            File signed = new File(work, 'signed.apk')
+            runTool(work, 'zipalign', ['-P', '16', '4', apk.absolutePath, aligned.absolutePath])
+            def args = ['sign', '--ks', signing.storeFile.absolutePath, '--ks-key-alias', signing.keyAlias,
+                        '--ks-pass', 'env:FAIRY_KS_PASS', '--key-pass', 'env:FAIRY_KEY_PASS',
+                        '--v4-signing-enabled', v4Signing.toString(), '--alignment-preserved', 'true']
+            if (signing.storeType) args.addAll(['--ks-type', signing.storeType])
+            ['1', '2', '3'].each { v ->
+                args.addAll(["--v${v}-signing-enabled".toString(), (original.schemes[v] || (v == '3' && original.schemes['3.1'])).toString()])
+            }
+            runTool(work, 'apksigner', args + ['--out', signed.absolutePath, aligned.absolutePath],
+                    [FAIRY_KS_PASS: signing.storePassword, FAIRY_KEY_PASS: signing.keyPassword])
+            if (signature(signed, work) != original) {
+                throw new GradleException("Fairy: ${host.name} 重签后的证书或 v1/v2/v3 签名方案与原宿主不一致。")
+            }
+            runTool(work, 'zipalign', ['-c', '-P', '16', '4', signed.absolutePath])
+            Files.move(signed.toPath(), host.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            def idsig = host.toPath().resolveSibling(host.name + '.idsig')
+            if (v4Signing) {
+                Files.move(new File(work, 'signed.apk.idsig').toPath(), idsig,
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                Files.deleteIfExists(idsig)
+            }
+            logger.lifecycle("[Fairy] 宿主 APK: ${host.absolutePath}")
+        } finally {
+            fileSystemOperations.delete { delete(work) }
+        }
+    }
+
+    Map signature(File apk, File work) {
+        def text = new ByteArrayOutputStream()
+        runTool(work, 'apksigner', ['verify', '--verbose', '--print-certs', apk.absolutePath], [:], text)
+        String report = text.toString('UTF-8')
+        def certs = (report =~ /(?m)^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)$/).collect { it[1] }.sort()
+        def schemes = (report =~ /(?m)^Verified using v(1|2|3|3\.1) scheme [^\r\n]+: (true|false)$/)
+                .collect { [it[1], it[2].toBoolean()] }.collectEntries()
+        if (certs.size() != 1 || schemes.size() != 4) {
+            throw new GradleException("Fairy: ${apk.name} 需要可验证的单一签名证书和签名方案。")
+        }
+        [certs: certs, schemes: schemes]
+    }
+
+    void runTool(File work, String tool, List args, Map env = [:], OutputStream stdout = null) {
+        File executable = new File(toolsDir.get().asFile, tool + (System.getProperty('os.name').startsWith('Windows')
+                ? (tool == 'apksigner' ? '.bat' : '.exe') : ''))
+        if (!executable.isFile()) throw new GradleException("Fairy: SDK Build Tools 缺少 ${executable}。")
+        execOperations.exec {
+            workingDir work
+            commandLine([executable.absolutePath] + args)
+            environment(env)
+            if (stdout != null) standardOutput = stdout
+        }
+    }
+}
+
+abstract class FairyHostResourcePublication {
+    @Inject abstract ExecOperations getExecOperations()
+
+    Map prepare(def task, ClassLoader agpLoader, File manifest, String packageName, File overlay) {
+        if (task.namespaced.get() || task.dynamicFeature.get() || !task.featureResourcePackages.isEmpty() || task.useStableIds.get()) {
+            throw new GradleException('Fairy: 自动公开宿主资源需要普通应用资源链接，且不能同时开启 AGP 注入的 stable IDs；请使用 -PfairyPreviousBar。')
+        }
+        def parameters = task.aaptAdditionalParameters.get().toList()
+        int overlayIndex = parameters.lastIndexOf(overlay.absolutePath)
+        parameters.subList(overlayIndex - 1, overlayIndex + 1).clear()
+        File work = new File(task.temporaryDir, 'fairy-resource-discovery')
+        work.mkdirs()
+        File discovery = new File(work, 'host.ap_')
+        def options = agpLoader.loadClass('com.android.builder.internal.aapt.AaptOptions')
+                .getConstructor(Collection, List).newInstance(task.noCompress.orNull, parameters)
+        def config = agpLoader.loadClass('com.android.builder.internal.aapt.AaptPackageConfig$Builder')
+                .getDeclaredConstructor().newInstance()
+                .setManifestFile(manifest)
+                .setOptions(options)
+                .setResourceOutputApk(discovery)
+                .setIntermediateDir(work)
+                .setAndroidJarPath(task.androidJarInput.androidJar.get().absolutePath)
+                .setComponentType(task.componentType.get())
+                .setCustomPackageForR(task.namespace.get())
+                .setImports(task.sharedLibraryDependencies.files)
+                .setResourceConfigs(task.resourceConfigs.get())
+                .setLocaleFilters(task.localeFilters.get())
+                .setPseudoLocalesEnabled(task.pseudoLocalesEnabled.get())
+                .setUseFinalIds(task.useFinalIds.get())
+        def compiledDependencies = task.compiledDependenciesResources.files
+        if (compiledDependencies.every { it.exists() }) {
+            config.addResourceDirectories(compiledDependencies.toList().reverse())
+        }
+        config.addResourceDir(task.inputResourcesDir.get().asFile)
+        if (task.navigationUpdatedFolder.isPresent()) {
+            config.addResourceDir(task.navigationUpdatedFolder.get().asFile)
+        }
+
+        def (service, input) = aaptService(task)
+        def logger = agpLoader.loadClass('com.android.build.gradle.internal.LoggerWrapper')
+                .getConstructor(org.gradle.api.logging.Logger).newInstance(task.logger)
+        service.getLeasingAapt2(input).link(config.build(), logger)
+
+        File executable = service.getAapt2ExecutablePath(input).toFile()
+        Map entries = readResources(executable, discovery, packageName)
+        File xml = new File(work, 'values/fairy_public.xml')
+        xml.parentFile.mkdirs()
+        def declarations = entries
+                .findAll { name, entry -> FairyHostResourcePublication.publishable(name) }
+                .collect { name, entry ->
+                    def (type, key) = name.split('/', 2)
+                    "    <public type=\"${type}\" name=\"${key}\" id=\"${entry.id}\" />"
+                }
+        xml.setText('<resources>\n' + declarations.join('\n') + '\n</resources>\n', 'UTF-8')
+        overlay.parentFile.mkdirs()
+        execOperations.exec {
+            commandLine executable.absolutePath, 'compile', '-o', overlay.parentFile.absolutePath, xml.absolutePath
+        }
+        entries
+    }
+
+    void verify(def task, File archive, String packageName, Map discovery) {
+        def (service, input) = aaptService(task)
+        Map linked = readResources(service.getAapt2ExecutablePath(input).toFile(), archive, packageName)
+        if (discovery.collectEntries { name, entry -> [(name): entry.id] } != linked.collectEntries { name, entry -> [(name): entry.id] }) {
+            throw new GradleException("Fairy: ${task.path} 自动公开资源后条目或 ID 发生变化，不能导出 BAR。")
+        }
+        def hidden = linked.find { name, entry -> FairyHostResourcePublication.publishable(name) && !entry.visible }
+        if (hidden) throw new GradleException("Fairy: ${task.path} 的宿主资源 ${hidden.key} 未公开，不能导出 BAR。")
+    }
+
+    private static List aaptService(def task) {
+        def input = task.aapt2
+        [input.aapt2DaemonBuildService.get(), input]
+    }
+
+    private static boolean publishable(String name) {
+        name ==~ /[a-z][a-z0-9_-]*\/[A-Za-z_][A-Za-z0-9_.]*/
+    }
+
+    private Map readResources(File executable, File archive, String packageName) {
+        def stdout = new ByteArrayOutputStream()
+        execOperations.exec {
+            commandLine executable.absolutePath, 'dump', 'resources', '--no-values', archive.absolutePath
+            standardOutput = stdout
+        }
+        Map entries = new TreeMap()
+        boolean host = false
+        stdout.toString('UTF-8').eachLine { line ->
+            if (line.startsWith('Package name=')) {
+                host = line.startsWith("Package name=${packageName} id=7f")
+            } else if (host) {
+                def match = line =~ /^    resource (0x[0-9a-f]{8}) (\S+)(?: (.*))?$/
+                if (match.matches()) {
+                    entries[match[0][2]] = [id: match[0][1], visible: (match[0][3] ?: '').tokenize().contains('PUBLIC')]
+                }
+            }
+        }
+        entries
+    }
+}
+
 abstract class FairyHostDependencies extends DefaultTask {
     @Classpath abstract ListProperty<RegularFile> getJars()
     @Classpath abstract ListProperty<Directory> getDirs()
@@ -409,12 +619,17 @@ abstract class FairyHostDependencies extends DefaultTask {
         origins.get().collect { it.id.displayName }.sort()
     }
 
-    @TaskAction void publish() {
-        Map<String, byte[]> local = new TreeMap<>(), kotlinModules = new TreeMap<>(), exported = new TreeMap<>()
+    @TaskAction
+    void publish() {
+        Map<String, byte[]> local = new TreeMap<>()
+        Map<String, byte[]> kotlinModules = new TreeMap<>()
+        Map<String, byte[]> exported = new TreeMap<>()
         Map<String, String> remote = new TreeMap<>()
         boolean exportApiClasses = apiClasses.isPresent()
         Set<String> publicGavs = publicModules.get()
-        Set<String> api = new TreeSet<>(), privateModules = new TreeSet<>()
+        Set<String> api = new TreeSet<>()
+        Set<String> privateModules = new TreeSet<>()
+
         def put = { Map<String, byte[]> target, String name, byte[] bytes ->
             byte[] previous = target.putIfAbsent(name, bytes)
             if (previous != null && !Arrays.equals(previous, bytes)) {
@@ -544,7 +759,7 @@ def primaryHostOutput(def artifacts, String variantName, String kind) {
 void writeHostResourceSeed(File output, String packageName) {
     output.parentFile.mkdirs()
     output.setText(
-            packageName + ":attr/public_static_final_host_attr_ = 0x7f010000\n" +
+            packageName + ":attr/public_static_final_host_attr_ = 0x7f310000\n" +
             packageName + ":drawable/public_static_final_host_drawable_ = 0x7f320000\n" +
             packageName + ":layout/public_static_final_host_layout_ = 0x7f330000\n" +
             packageName + ":anim/public_static_final_host_anim_ = 0x7f340000\n" +
@@ -566,252 +781,4 @@ void writeHostResourceSeed(File output, String packageName) {
             packageName + ":plurals/public_static_final_host_plurals_ = 0x7f440000\n" +
             packageName + ":interpolator/public_static_final_host_interpolator_ = 0x7f450000\n" +
             packageName + ":transition/public_static_final_host_transition_ = 0x7f460000\n", 'UTF-8')
-}
-
-def createThemePatch(File mergedResDir, String packageName, File patchDir) {
-    FileTree allxmlFiles = fileTree(dir: mergedResDir)
-    allxmlFiles.include 'values/values*.xml',
-                        'values-v1*/values-v1*.xml',
-                        'values-v2*/values-v2*.xml',
-                        'values-v3*/values-v3*.xml',
-                        'values-*-v1*/values-*-v1*.xml',
-                        'values-*-v2*/values-*-v2*.xml',
-                        'values-*-v4/values-*-v4.xml',
-                        'values-*-v8/values-*-v8.xml',
-                        'values-land/values-land.xml'
-
-    allxmlFiles.each { File itemFile ->
-        def valuesDir = itemFile.getAbsolutePath().replace(itemFile.getParentFile().getParentFile().absolutePath, "").replace(itemFile.name, "")
-        def destFile = new File(patchDir, 'res' + valuesDir + "patch_" + itemFile.name)
-        destFile.getParentFile().mkdirs()
-        println "export from " + itemFile + " to " + destFile
-        ThemeProcessor.exportThemeStyle(itemFile, destFile, packageName)
-    }
-}
-
-public class ThemeProcessor extends DefaultHandler {
-
-    public static void exportThemeStyle(File srcFile, File destFile, String packageName) {
-        try {
-            SAXParser saxParser = SAXParserFactory.newInstance().newSAXParser();
-            saxParser.parse(new FileInputStream(srcFile), new ThemeProcessor(destFile, packageName));
-        } catch (ParserConfigurationException e) {
-            System.out.println(e.getMessage());
-        } catch (SAXException e) {
-            System.out.println(e.getMessage());
-        } catch (FileNotFoundException e) {
-            System.out.println(e.getMessage());
-        } catch (IOException e) {
-            System.out.println(e.getMessage());
-        }
-
-    }
-
-    ////////////////
-    ////////////////
-    ////////////////
-
-    File destFile;
-    String packageName;
-    Stack<Node> stack = new Stack<Node>();
-    BufferedWriter outXmlStream = null;
-    BufferedWriter outPublicAttrStream = null;
-
-    HashSet<String> attrSets = new HashSet<>();
-
-    HashSet<String> dupcate = new HashSet<>();
-
-    public ThemeProcessor(File destFile, String packageName) {
-        this.destFile = destFile;
-        this.packageName = packageName;
-    }
-
-    public void startDocument() throws SAXException {
-        try {
-            outXmlStream = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(destFile), "UTF-8"));
-            outXmlStream.write("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
-            outXmlStream.write("\n<!-- AUTO-GENERATED FILE.  DO NOT MODIFY -->");
-        } catch (FileNotFoundException e) {
-            e.printStackTrace();
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public void startElement(String uri, String localName, String qName, Attributes attributes) throws SAXException {
-
-        if (qName.equals("bool") || qName.equals("color") || qName.equals("dimen") || qName.equals("eat-comment")
-                || qName.equals("integer") || qName.equals("string")
-                || qName.equals("ns2:g") || qName.equals("ns1:g")
-                || qName.equals("u")) {
-            stack.add(new Node(attributes.getValue("name"), false, true));
-            return;
-        }
-
-        boolean skip = false;
-        if (!qName.equals("declare-styleable")) {
-            String space = "\n";
-            for (int i = 0; i < stack.size(); i++) {
-                space = space + "    ";
-            }
-            String tag = space + "<" + qName;
-            for (int i = 0; i < attributes.getLength(); i++) {
-                tag = tag + " " + attributes.getQName(i) + "=\""+ attributes.getValue(i) + "\"";
-            }
-            tag = tag + ">";
-            try {
-                if (qName.equals("attr") && (attributes.getValue("name").startsWith("android:") || (attrSets.add(attributes.getValue("name"))?false:(dupcate.add(attributes.getValue("name"))?true:true)))
-                        || (qName.equals("public") && (!attributes.getValue("type").equals("attr") || attributes.getValue("name").startsWith("public_static_final_")))) {
-                    //skip
-                    skip = true;
-                } else {
-                    if (qName.equals("enum")) {
-                        if (!stack.empty()) {
-                            Node top = stack.peek();
-                            if (!dupcate.contains(top.name)) {
-                                outXmlStream.write(tag);
-                                if (qName.equals("attr") && outPublicAttrStream != null) {
-                                    outPublicAttrStream.write(tag.replace("<attr", "<public type=\"attr\" ") + "</public>")
-                                }
-                            }
-                        } else {
-                            outXmlStream.write(tag);
-                            if (qName.equals("attr") && outPublicAttrStream != null) {
-                                outPublicAttrStream.write(tag.replace("<attr", "<public type=\"attr\" ") + "</public>")
-                            }
-                        }
-                    } else {
-                        outXmlStream.write(tag);
-                        if (qName.equals("attr") && outPublicAttrStream != null) {
-                            outPublicAttrStream.write(tag.replace("<attr", "<public type=\"attr\" ") + "</public>")
-                        }
-                    }
-                }
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-        }
-
-        if (!stack.empty()) {
-            Node top = stack.peek();
-            top.hasChild = true;
-        }
-        stack.add(new Node(attributes.getValue("name"), false, skip));
-    }
-
-    public void endElement(String uri, String localName, String qName) throws SAXException {
-
-        Node node = stack.pop();
-        if (node.skip) {
-            return;
-        }
-
-        if (!qName.equals("declare-styleable")) {
-            String space = "";
-            if (node.hasChild) {
-                space = "\n";
-                for (int i = 0; i < stack.size(); i++) {
-                    space = space + "    ";
-                }
-            }
-            try {
-                if (!stack.empty()) {
-                    Node parent = stack.peek();
-                    if (qName.equals("enum") && dupcate.contains(parent.name)) {
-                        //nothing
-                    } else {
-                        outXmlStream.write(space + "</" + qName + ">");
-                    }
-                } else {
-                    outXmlStream.write(space + "</" + qName + ">");
-                }
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-        }
-
-    }
-
-    public void characters(char[] ch, int start, int length) throws SAXException {
-        Node node = stack.peek();
-        if (node.skip) {
-            return;
-        }
-
-        String text = new String(ch, start, length);
-        text = text.replaceAll("[\n ]", "");
-        if (text.length() > 0) {
-            try {
-                if (text.startsWith("@color")) {
-                    text = text.replace("@color", "@*" + packageName +":color");
-
-                } else if (text.startsWith("@dimen")) {
-                    text = text.replace("@dimen", "@*" + packageName +":dimen");
-
-                } else if (text.startsWith("@string")) {
-                    text = text.replace("@string", "@*" + packageName +":string");
-
-                } else if (text.startsWith("@bool")) {
-                    text = text.replace("@bool", "@*" + packageName +":bool");
-
-                } else if (text.startsWith("@integer")) {
-                    text = text.replace("@integer", "@*" + packageName +":integer");
-
-                } else if (text.startsWith("@layout")) {
-                    text = text.replace("@layout", "@*" + packageName +":layout");
-
-                } else if (text.startsWith("@anim")) {
-                    text = text.replace("@anim", "@*" + packageName +":anim");
-
-                } else if (text.startsWith("@id")) {
-                    text = text.replace("@id", "@*" + packageName +":id");
-
-                } else if (text.startsWith("@drawable")) {
-                    text = text.replace("@drawable", "@*" + packageName +":drawable");
-
-                    //} else if (text.startsWith("?attr")) {
-                    //    text = text.replace("?attr", "?*" + packageName +":attr");
-                } else if (text.startsWith("@mipmap")) {
-                    text = text.replace("@mipmap", "@*" + packageName +":mipmap");
-                } else if (text.startsWith("@style")) {
-                    if (node.name.equals("android:windowAnimationStyle")) {
-                        text = text.replace("@style", "@*" + packageName +":style");
-                    }
-                }
-
-                outXmlStream.write(text);
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-        }
-    }
-
-    public void endDocument() throws SAXException {
-        try {
-            outXmlStream.flush();
-            outXmlStream.close();
-
-            if (outPublicAttrStream != null) {
-                outPublicAttrStream.write("\n</resources>");
-                outPublicAttrStream.flush();
-                outPublicAttrStream.close();
-            }
-
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static class Node {
-        String name = null;
-        boolean hasChild = false;
-        boolean skip = false;
-
-        public Node(String name, boolean hasChild, boolean skip) {
-            this.name = name;
-            this.hasChild = hasChild;
-            this.skip = skip;
-        }
-    }
-
 }

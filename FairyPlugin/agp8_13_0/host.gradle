@@ -5,8 +5,8 @@ import org.xml.sax.helpers.DefaultHandler
 import javax.xml.parsers.ParserConfigurationException
 import javax.xml.parsers.SAXParser
 import javax.xml.parsers.SAXParserFactory
+import java.security.DigestInputStream
 import java.security.MessageDigest
-import java.util.regex.Pattern
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -52,44 +52,43 @@ class FaiyExt {
     }
 
     public void setModulesShouldBeKept(List<String> modules) {
-        if (modules) throw new GradleException('Fairy: modulesShouldBeKept 已不再复制依赖；请在宿主用 api 声明需要对插件开放的库。')
+        if (modules) throw new GradleException("Fairy: 宿主不再支持 fairy.modulesShouldBeKept = ${modules}。请移除此配置，在宿主 dependencies 中用 api 声明要共享的库，再导出 BAR。")
     }
 }
 def fairyExtension = extensions.create('fairy', FaiyExt)
 
 def previousBarPath = providers.gradleProperty('fairyPreviousBar').orNull
 if (previousBarPath != null && previousBarPath.trim().isEmpty()) {
-    throw new GradleException('Fairy: -PfairyPreviousBar 需要指定上一版宿主 BAR 的文件路径。')
+    throw new GradleException('Fairy: -PfairyPreviousBar 已传入但值为空。请指定上一版宿主 BAR 的文件路径；若不复用资源 ID，请移除此参数。')
 }
 def previousBar = previousBarPath == null ? null : rootProject.file(previousBarPath)
-def stableIdsInput = layout.buildDirectory.file(previousBar == null
-        ? 'outputs/public_ids.properties' : 'intermediates/fairyPreviousResourceIds/public_ids.properties')
+def previousIdsFile = layout.buildDirectory.file('intermediates/fairyPreviousResourceIds/public_ids.properties')
 def preparePreviousIds = previousBar == null ? null : tasks.register('prepareFairyPreviousResourceIds') {
     inputs.file(previousBar).withPropertyName('previousBar').withPathSensitivity(PathSensitivity.NONE)
-    outputs.file(stableIdsInput)
+    outputs.file(previousIdsFile)
     doLast {
         byte[] ids
         try {
             new ZipFile(previousBar).withCloseable { bar ->
                 def entry = bar.getEntry('generated_exported_all_resouces.properties')
                 if (entry == null || entry.size == 0) {
-                    throw new GradleException("Fairy: 上一版 BAR ${previousBar} 缺少完整资源 ID 表 generated_exported_all_resouces.properties。")
+                    throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的 generated_exported_all_resouces.properties 缺失或为空，无法复用资源 ID。请使用包含完整资源 ID 表的上一版 BAR。")
                 }
                 ids = bar.getInputStream(entry).withCloseable { it.bytes }
             }
         } catch (IOException error) {
-            throw new GradleException("Fairy: 无法读取上一版宿主 BAR ${previousBar}。", error)
+            throw new GradleException("Fairy: 无法从上一版宿主 BAR ${previousBar} 读取 generated_exported_all_resouces.properties。请检查文件权限或重新取得完整 BAR；读取异常见下方原因。", error)
         }
-        File output = stableIdsInput.get().asFile
+        File output = previousIdsFile.get().asFile
         output.parentFile.mkdirs()
         output.bytes = ids
     }
 }
-android.androidResources.additionalParameters('--stable-ids', stableIdsInput.get().asFile.absolutePath)
 
 def minifiedHostVariants = [:]
 def hostExports = [:]
 def modernVariants = [:]
+def hostResourceIds = [:]
 // Applied scripts do not inherit the consuming build's AGP compilation classpath.
 def agpLoader = androidComponents.class.classLoader
 def scopedClasses = agpLoader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
@@ -100,14 +99,35 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     if (variant.shrinkResources) {
         throw new GradleException("[Fairy] 宿主变体 ${name} 开启了资源压缩（shrinkResources），导出的 BAR 会导致插件 AAPT2 资源链接失败。请将宿主的 shrinkResources 设为 false；可保留 R8 代码混淆。")
     }
+    def applicationId = variant.applicationId
+    def idsFile = previousBar == null
+            ? layout.buildDirectory.file("intermediates/fairyHostResourceIds/${variant.dirName}/public_ids.properties")
+            : previousIdsFile
+    def prepareIds = preparePreviousIds ?: tasks.register("prepare${name.capitalize()}FairyHostResourceIds") { task ->
+        task.inputs.property('applicationId', applicationId)
+        task.outputs.file(idsFile)
+        task.doLast { writeHostResourceSeed(idsFile.get().asFile, applicationId.get()) }
+    }
+    hostResourceIds[name] = [file: idsFile, producer: prepareIds]
+    variant.androidResources.aaptAdditionalParameters.addAll(idsFile.map { ids ->
+        ['--stable-ids', ids.asFile.absolutePath]
+    })
     modernVariants[name] = variant
     def runtime = variant.runtimeConfiguration
     def artifacts = runtime.incoming.artifactView {
         attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, 'android-classes-jar')
     }.artifacts
+    def mavenArtifacts = runtime.incoming.artifactView {
+        componentFilter { it instanceof ModuleComponentIdentifier }
+    }.artifacts
     def exported = tasks.register("export${name.capitalize()}FairyDependencies", FairyHostDependencies) {
         runtimeFiles.from(artifacts.artifactFiles)
         origins.set(artifacts.resolvedArtifacts)
+        mavenFiles.from(mavenArtifacts.artifactFiles)
+        mavenFingerprints.set(mavenArtifacts.resolvedArtifacts.map { selected ->
+            FairyHostDependencies.fingerprintArtifacts(selected)
+        })
+        mavenFingerprints.finalizeValueOnRead()
         publicModules.set(providers.provider {
             def compile = variant.compileConfiguration
             def roots = compile.hierarchy.findAll { conf ->
@@ -121,7 +141,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
             }
             apiGraph.incoming.resolutionResult.allDependencies.each { edge ->
                 if (edge instanceof UnresolvedDependencyResult) {
-                    throw new GradleException("Fairy: 无法解析宿主 API 依赖 ${edge.requested}。", edge.failure)
+                    throw new GradleException("Fairy: 宿主变体 ${name} 无法解析 API 依赖 ${edge.requested}。请根据下方原因检查依赖坐标、版本和仓库配置。", edge.failure)
                 }
             }
             apiGraph.incoming.resolutionResult.allComponents.collect { it.id }
@@ -134,16 +154,12 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     variant.artifacts.forScope(projectClassesScope).use(exported).toGet(scopedClasses, { it.jars }, { it.dirs })
     hostExports[name] = exported
     if (variant.isMinifyEnabled()) {
-        if (fairyMinify == null) throw new GradleException('Fairy: 混淆宿主需要加载 minify.gradle。')
+        if (fairyMinify == null) throw new GradleException("Fairy: 宿主变体 ${name} 已开启混淆，但未加载 Fairy 混淆支持。请使用同一版本的 host.gradle 和 minify.gradle。")
         minifiedHostVariants[name] = fairyMinify.prepareHost(variant, exported, FairyHostDependencies)
     }
 }
 
 afterEvaluate {
-
-    if (android.defaultConfig.applicationId == null) {
-        throw new Exception("宿主build.gradle未配置android.defaultConfig.applicationId")
-    }
 
     //收集需要内置的插件文件地址
     configurations.innerPlugin.files.each { file ->
@@ -160,6 +176,8 @@ afterEvaluate {
         def exported = hostExports[varName]
         def hostInfoFile = baselineOutputs.map { it.file('HostInfo.prop') }
         def hostClassesFile = exported.flatMap { it.baseline }
+        def applicationId = variant.applicationId
+        def builtArtifactsLoader = variant.artifacts.builtArtifactsLoader
 
         println 'Check Env : variant=' + varName +  ", buildTypeName=" + buildTypeName + ", flavorName=" + flavorName + ", varDirName=" + varDirName
 
@@ -168,6 +186,7 @@ afterEvaluate {
             // AGP 的 merged.dir 只保留本轮重写的 values，未编译资源输出才保存完整合并结果。
             def mergedResources = mergeTask.mergedNotCompiledResourcesOutputDirectory
             mergedResources.set(layout.buildDirectory.dir("intermediates/fairyThemeMergedResources/${varDirName}"))
+            mergeTask.inputs.property('fairyHostApplicationId', applicationId)
             mergeTask.outputs.dir(patchDir)
             mergeTask.doLast {
                 println '生成一份主题patch包，编译非独立插件时需要此包'
@@ -175,7 +194,7 @@ afterEvaluate {
                 File output = patchDir.get().asFile
                 project.delete(output)
                 output.mkdirs()
-                createThemePatch(mergedResources.get().asFile, buildTypeName, output)
+                createThemePatch(mergedResources.get().asFile, applicationId.get(), output)
             }
         }
 
@@ -201,37 +220,31 @@ afterEvaluate {
 
         boolean hostMinified = minifiedHostVariants.containsKey(varName)
         def updateManifest = { manifestTask, String pluginProcessName, String compatibleWithHostVersion ->
+            def manifests = builtArtifactsLoader.load(manifestTask.multiApkManifestOutputDirectory.get())
+            def primary = primaryHostOutput(manifests, varName, 'Manifest')
+            def primaryManifest = primary.path.toFile().getText('UTF-8')
+            // Keep the XML-escaped versionName used by the plugin Manifest patch.
+            def versionName = primaryManifest =~ /android:versionName\s*=\s*"([^"]*)"/
+            def versionCode = primaryManifest =~ /android:versionCode\s*=\s*"([^"]*)"/
+            def info = new Properties()
+            info.setProperty('host.versionName', versionName.find() ? versionName.group(1) : '')
+            info.setProperty('host.versionCode', versionCode.find() ? versionCode.group(1) : (primary.versionCode?.toString() ?: ''))
+            info.setProperty('host.buildType', buildTypeName)
+            info.setProperty('host.flavorName', flavorName == null ? 'null' : flavorName)
+            info.setProperty('host.varName', varName)
+            info.setProperty('host.varDirName', varDirName)
+            info.setProperty('host.minifyEnabled', hostMinified.toString())
+            info.setProperty('host.applicationId', applicationId.get())
+            File hostInfo = hostInfoFile.get().asFile
+            hostInfo.parentFile.mkdirs()
+            hostInfo.withOutputStream { info.store(it, 'Host Manifest') }
+
             fileTree(manifestTask.multiApkManifestOutputDirectory).include("**/AndroidManifest.xml").each { manifestFile ->
                 println '正在检查Manifest中的插件配置是否正确' + manifestFile.absolutePath
 
                 def originManifestContent = manifestFile.getText('UTF-8')
                 if (originManifestContent.contains("{applicationId}")) {
-                    throw new Exception("宿主build.gradle未配置android.defaultConfig.applicationId")
-                }
-
-                //生成prop文件
-                def pattern = Pattern.compile("versionName\\s*=\\s*\"(.+?)\"");
-                def matcher = pattern.matcher(originManifestContent);
-                if (matcher.find()) {
-                    def versionName = matcher.group(1)
-                    File hostInfo = hostInfoFile.get().asFile
-                    hostInfo.parentFile.mkdirs()
-                    println '正在生成文件' + hostInfo.absolutePath
-                    hostInfo.write("#Host Manifest CREATED AT " + new Date().format("yyyy-MM-dd HH:mm::ss"))
-                    hostInfo.append("\nhost.versionCode=" + android.defaultConfig.versionCode)
-                    //versionName可能有后缀，所以以Manifest中为准
-                    hostInfo.append("\nhost.versionName=" + versionName)
-                    hostInfo.append("\nhost.buildType=" + buildTypeName)
-                    hostInfo.append("\nhost.flavorName=" + flavorName)
-                    hostInfo.append("\nhost.varName=" + varName)
-                    hostInfo.append("\nhost.varDirName=" + varDirName)
-                    hostInfo.append("\nhost.minifyEnabled=" + hostMinified)
-                    def packageName = android.defaultConfig.applicationId
-                    if (android.buildTypes[buildTypeName].applicationIdSuffix != null) {
-                        packageName = packageName + android.buildTypes[buildTypeName].applicationIdSuffix;
-                    }
-
-                    hostInfo.append("\nhost.applicationId=" + packageName)
+                    throw new Exception("Fairy: 宿主变体 ${varName} 的 Manifest 中仍有未替换的 {applicationId}。请检查宿主 android.defaultConfig.applicationId 和 Manifest 的占位符写法。")
                 }
 
                 //指定插件进程名，设置为空串或者null即是和宿主同进程
@@ -269,52 +282,22 @@ afterEvaluate {
             manifestTask.inputs.property('fairyPluginProcess', pluginProcessName).optional(true)
             manifestTask.inputs.property('fairyCompatibleWithHostVersion', compatibleWithHostVersion).optional(true)
             manifestTask.inputs.property('fairyHostMinified', hostMinified)
+            manifestTask.inputs.property('fairyHostApplicationId', applicationId)
             manifestTask.doLast { updateManifest(manifestTask, pluginProcessName, compatibleWithHostVersion) }
-        }
-
-        tasks.findByName("process${varName.capitalize()}Resources").doFirst {
-            File public_ids = stableIdsInput.get().asFile
-            if (previousBar != null) {
-                def applicationId = variant.applicationId.get()
-                if (!public_ids.readLines('UTF-8').any { it.startsWith(applicationId + ':') }) {
-                    throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的资源 ID 表中没有 ${applicationId} 的记录。")
-                }
-                return
-            }
-            if (!public_ids.exists()) {
-                def packageName = android.defaultConfig.applicationId
-                public_ids.parentFile.mkdirs()
-                public_ids.write(
-                        packageName + ":attr/public_static_final_host_attr_ = 0x7f010000\n" +
-                        packageName + ":drawable/public_static_final_host_drawable_ = 0x7f320000\n" +
-                        packageName + ":layout/public_static_final_host_layout_ = 0x7f330000\n" +
-                        packageName + ":anim/public_static_final_host_anim_ = 0x7f340000\n" +
-                        packageName + ":xml/public_static_final_host_xml_ = 0x7f350000\n" +
-                        packageName + ":raw/public_static_final_host_raw_ = 0x7f360000\n" +
-                        packageName + ":dimen/public_static_final_host_dimen_ = 0x7f370000\n" +
-                        packageName + ":string/public_static_final_host_string_ = 0x7f380000\n" +
-                        packageName + ":style/public_static_final_host_style_ = 0x7f390000\n" +
-                        packageName + ":color/public_static_final_host_color_ = 0x7f3a0000\n" +
-                        packageName + ":id/public_static_final_host_id_ = 0x7f3b0000\n" +
-                        packageName + ":bool/public_static_final_host_bool_ = 0x7f3c0000\n" +
-                        packageName + ":integer/public_static_final_host_int_ = 0x7f3d0000\n" +
-                        packageName + ":array/public_static_final_host_array_ = 0x7f3e0000\n" +
-                        packageName + ":menu/public_static_final_host_menu_ = 0x7f3f0000\n" +
-                        packageName + ":mipmap/public_static_final_host_mipmap_ = 0x7f400000\n" +
-                        packageName + ":animator/public_static_final_host_animator_ = 0x7f410000\n" +
-                        packageName + ":fraction/public_static_final_host_fraction_ = 0x7f420000\n" +
-                        packageName + ":font/public_static_final_host_font_ = 0x7f430000\n" +
-                        packageName + ":plurals/public_static_final_host_plurals_ = 0x7f440000\n" +
-                        packageName + ":interpolator/public_static_final_host_interpolator_ = 0x7f450000\n" +
-                        packageName + ":transition/public_static_final_host_transition_ = 0x7f460000\n")
-            }
         }
 
         def linkResources = tasks.named("process${varName.capitalize()}Resources")
         linkResources.configure { linkTask ->
-            if (preparePreviousIds != null) {
-                linkTask.dependsOn(preparePreviousIds)
-                linkTask.inputs.file(stableIdsInput).withPropertyName('fairyPreviousResourceIds')
+            def resourceIds = hostResourceIds[varName]
+            linkTask.dependsOn(resourceIds.producer)
+            linkTask.inputs.file(resourceIds.file).withPropertyName('fairyHostResourceIds')
+            if (previousBar != null) {
+                linkTask.doFirst {
+                    String packageName = applicationId.get()
+                    if (!resourceIds.file.get().asFile.readLines('UTF-8').any { it.startsWith(packageName + ':') }) {
+                        throw new GradleException("Fairy: 上一版 BAR ${previousBar} 的资源 ID 表中没有 ${packageName} 的记录。请传入该 applicationId 对应的上一版 BAR，并核对 flavor 或 applicationIdSuffix。")
+                    }
+                }
             }
             linkTask.outputs.files(['generated_exported_all_resouces.properties', 'public_attrs.properties', 'resources.ap_'].collect {
                 baselineOutputs.map { dir -> dir.file(it) }
@@ -335,11 +318,11 @@ afterEvaluate {
                     }
                 }
 
+                def linked = builtArtifactsLoader.load(linkTask.linkedResourcesOutputDir.get())
+                def primary = primaryHostOutput(linked, varName, 'AAPT2')
                 project.copy {
-                    from linkTask.linkedResourcesOutputDir
-                    include '*.ap_'
+                    from primary.path.toFile()
                     into baselineOutputs
-                    duplicatesStrategy = DuplicatesStrategy.WARN
                     rename { 'resources.ap_' }
                 }
             }
@@ -379,7 +362,7 @@ afterEvaluate {
             from(exported.flatMap { it.contract }) { into 'fairy-dependencies' }
             from(layout.buildDirectory.dir('outputs')) {
                 exclude '*.ap_', 'HostInfo.prop', 'host_classes.jar', 'host_dependencies.gradle',
-                        'generated_exported_all_resouces.properties', 'public_attrs.properties',
+                        'generated_exported_all_resouces.properties', 'public_attrs.properties', 'public_ids.properties',
                         'mapping/**', 'minifyWithR8/**', 'fairy-dependencies/**'
             }
             attachHostAbi?.call(bar)
@@ -413,6 +396,8 @@ abstract class FairyHostDependencies extends DefaultTask {
     @Classpath abstract ListProperty<RegularFile> getJars()
     @Classpath abstract ListProperty<Directory> getDirs()
     @Classpath abstract ConfigurableFileCollection getRuntimeFiles()
+    @InputFiles @PathSensitive(PathSensitivity.NONE) abstract ConfigurableFileCollection getMavenFiles()
+    @Input abstract MapProperty<String, List<String>> getMavenFingerprints()
     @Internal abstract SetProperty<ResolvedArtifactResult> getOrigins()
     @Input abstract SetProperty<String> getPublicModules()
     @OutputFile abstract RegularFileProperty getBaseline()
@@ -433,7 +418,7 @@ abstract class FairyHostDependencies extends DefaultTask {
         def put = { Map<String, byte[]> target, String name, byte[] bytes ->
             byte[] previous = target.putIfAbsent(name, bytes)
             if (previous != null && !Arrays.equals(previous, bytes)) {
-                throw new GradleException("Fairy: 宿主存在多个实现不同的类 ${name}。")
+                throw new GradleException("Fairy: 导出宿主 BAR 时发现类 ${name} 的两份字节码不同。请移除重复来源，或让宿主只使用同一份类实现。")
             }
         }
         def putLocal = { File file ->
@@ -460,7 +445,7 @@ abstract class FairyHostDependencies extends DefaultTask {
                 FairyHostDependencies.readClasses(artifact.file) { name, bytes ->
                     String previous = remote.putIfAbsent(name, gav)
                     if (previous != null && previous != gav) {
-                        throw new GradleException("Fairy: 宿主 Maven 模块 ${previous} 和 ${gav} 同时提供 ${name}。")
+                        throw new GradleException("Fairy: 导出宿主 BAR 时，Maven 模块 ${previous} 和 ${gav} 同时提供类 ${name}。请排除重复模块或更换其中一个依赖版本。")
                     }
                     if (exportApiClasses && visible) put(exported, name, bytes)
                 }
@@ -470,19 +455,42 @@ abstract class FairyHostDependencies extends DefaultTask {
         }
         def overlap = local.keySet().find { remote.containsKey(it) }
         if (overlap != null) {
-            throw new GradleException("Fairy: 本地制品和宿主 Maven 模块 ${remote[overlap]} 同时提供 ${overlap}。")
+            throw new GradleException("Fairy: 导出宿主 BAR 时，本地制品和 Maven 模块 ${remote[overlap]} 同时提供类 ${overlap}。请只保留一处定义。")
         }
         File dir = contract.get().asFile
         dir.mkdirs()
         new File(dir, 'format.properties').setText('version=1\n', 'UTF-8')
         new File(dir, 'api.tsv').setText(api.collect { it.replace(':', '\t') + '\n' }.join(), 'UTF-8')
         new File(dir, 'non-api.tsv').setText(privateModules.collect { it.replace(':', '\t') + '\n' }.join(), 'UTF-8')
+        def fingerprints = mavenFingerprints.get()
+        new File(dir, 'artifacts.tsv').withWriter('UTF-8') { out ->
+            new TreeSet<>(api + privateModules).each { gav ->
+                def selected = fingerprints[gav]
+                if (!selected) throw new GradleException("Fairy: 无法取得宿主 Maven 制品 ${gav} 的原始文件指纹，不能在 ${dir} 中生成完整的 artifacts.tsv。请确认宿主运行依赖可解析到原始 JAR/AAR，再导出 BAR。")
+                selected.each { hash -> out.write(gav.replace(':', '\t') + '\t' + hash + '\n') }
+            }
+        }
         new File(dir, 'runtime-types.txt').setText((local.keySet() + remote.keySet()).sort().collect { it[0..-7] + '\n' }.join(), 'UTF-8')
         FairyHostDependencies.writeJar(baseline.get().asFile, new TreeMap<>(local + kotlinModules))
         if (exportApiClasses) FairyHostDependencies.writeJar(apiClasses.get().asFile, exported)
         if (originsIndex.isPresent()) {
             originsIndex.get().asFile.setText(remote.collect { entry, gav -> "${entry}\t${gav}\n" }.join(), 'UTF-8')
         }
+    }
+
+    static Map<String, List<String>> fingerprintArtifacts(Set<ResolvedArtifactResult> artifacts) {
+        Map<String, List<String>> fingerprints = new TreeMap<>()
+        artifacts.each { artifact ->
+            def id = artifact.id.componentIdentifier
+            String gav = "${id.group}:${id.module}:${id.version}"
+            MessageDigest digest = MessageDigest.getInstance('SHA-256')
+            new DigestInputStream(artifact.file.newInputStream(), digest).withCloseable {
+                it.transferTo(OutputStream.nullOutputStream())
+            }
+            fingerprints.computeIfAbsent(gav) { [] }.add(digest.digest().encodeHex().toString())
+        }
+        fingerprints.values().each { it.unique().sort() }
+        fingerprints
     }
 
     static boolean isClass(String name) {
@@ -522,13 +530,45 @@ abstract class FairyHostDependencies extends DefaultTask {
     }
 }
 
-def createThemePatch(File mergedResDir, String buildType, File patchDir) {
-
-    def packageName = android.defaultConfig.applicationId
-    if (android.buildTypes[buildType].applicationIdSuffix != null) {
-        packageName = packageName + android.buildTypes[buildType].applicationIdSuffix;
+def primaryHostOutput(def artifacts, String variantName, String kind) {
+    if (!artifacts?.elements) {
+        throw new GradleException("Fairy: 找不到宿主变体 ${variantName} 的 ${kind} 输出：AGP 产物清单缺失或没有可用条目。请单独重新构建该宿主变体并检查上游任务输出。")
     }
+    // Prefer SINGLE/UNIVERSAL; without an unfiltered output, order by filter keys, not metadata order.
+    artifacts.elements.min { output ->
+        def filters = output.filters.collect { "${it.filterType.name()}=${it.identifier}".toString() }.sort()
+        "${filters.isEmpty() ? '0' : '1'}:${filters.join(',')}:${output.outputType.name()}".toString()
+    }
+}
 
+void writeHostResourceSeed(File output, String packageName) {
+    output.parentFile.mkdirs()
+    output.setText(
+            packageName + ":attr/public_static_final_host_attr_ = 0x7f010000\n" +
+            packageName + ":drawable/public_static_final_host_drawable_ = 0x7f320000\n" +
+            packageName + ":layout/public_static_final_host_layout_ = 0x7f330000\n" +
+            packageName + ":anim/public_static_final_host_anim_ = 0x7f340000\n" +
+            packageName + ":xml/public_static_final_host_xml_ = 0x7f350000\n" +
+            packageName + ":raw/public_static_final_host_raw_ = 0x7f360000\n" +
+            packageName + ":dimen/public_static_final_host_dimen_ = 0x7f370000\n" +
+            packageName + ":string/public_static_final_host_string_ = 0x7f380000\n" +
+            packageName + ":style/public_static_final_host_style_ = 0x7f390000\n" +
+            packageName + ":color/public_static_final_host_color_ = 0x7f3a0000\n" +
+            packageName + ":id/public_static_final_host_id_ = 0x7f3b0000\n" +
+            packageName + ":bool/public_static_final_host_bool_ = 0x7f3c0000\n" +
+            packageName + ":integer/public_static_final_host_int_ = 0x7f3d0000\n" +
+            packageName + ":array/public_static_final_host_array_ = 0x7f3e0000\n" +
+            packageName + ":menu/public_static_final_host_menu_ = 0x7f3f0000\n" +
+            packageName + ":mipmap/public_static_final_host_mipmap_ = 0x7f400000\n" +
+            packageName + ":animator/public_static_final_host_animator_ = 0x7f410000\n" +
+            packageName + ":fraction/public_static_final_host_fraction_ = 0x7f420000\n" +
+            packageName + ":font/public_static_final_host_font_ = 0x7f430000\n" +
+            packageName + ":plurals/public_static_final_host_plurals_ = 0x7f440000\n" +
+            packageName + ":interpolator/public_static_final_host_interpolator_ = 0x7f450000\n" +
+            packageName + ":transition/public_static_final_host_transition_ = 0x7f460000\n", 'UTF-8')
+}
+
+def createThemePatch(File mergedResDir, String packageName, File patchDir) {
     FileTree allxmlFiles = fileTree(dir: mergedResDir)
     allxmlFiles.include 'values/values*.xml',
                         'values-v1*/values-v1*.xml',
@@ -722,6 +762,9 @@ public class ThemeProcessor extends DefaultHandler {
 
                 } else if (text.startsWith("@anim")) {
                     text = text.replace("@anim", "@*" + packageName +":anim");
+
+                } else if (text.startsWith("@interpolator")) {
+                    text = text.replace("@interpolator", "@*" + packageName +":interpolator");
 
                 } else if (text.startsWith("@id")) {
                     text = text.replace("@id", "@*" + packageName +":id");

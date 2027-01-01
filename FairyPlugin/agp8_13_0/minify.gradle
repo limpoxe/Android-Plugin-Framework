@@ -61,17 +61,28 @@ extensions.add('fairyMinify', [
             bar.from(publishAbi.flatMap { it.linkageMapping }) { into "mapping/${varName}" }
         }
     },
-    preparePlugin: { variant, File baselineDir, Properties hostInfo, Map<String, String> privateModules, Closure resolveJars ->
+    preparePlugin: { variant, File baselineDir, Properties hostInfo, Collection<String> publicModules, Map<String, String> privateModules, Closure resolveJars ->
         String name = variant.name.capitalize()
         def loader = androidComponents.class.classLoader
         def classes = loader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
         def all = loader.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope').getField('ALL').get(null)
         def provided = loader.loadClass('com.android.build.api.artifact.impl.InternalScopedArtifacts$InternalScope').getField('COMPILE_ONLY').get(null)
+        def privateOriginals = project.files(providers.provider {
+            def index = new File(baselineDir, 'fairy-abi/support-modules.tsv')
+            if (!index.isFile()) return []
+            def coordinates = index.readLines('UTF-8').findAll { it }.collect { it.split('\t', -1)[0] }.unique()
+            if (!privateModules.values().containsAll(coordinates)) {
+                throw new GradleException("Fairy: BAR 的后端支持清单 ${index} 包含未登记在 fairy-dependencies/non-api.tsv 中的宿主私有依赖。请用同一次宿主构建重新导出 BAR，不要混用清单。")
+            }
+            resolveJars(coordinates)
+        })
         def linkage = tasks.register("verify${name}FairyLinkage", FairyLinkageRules) {
             baseline.set(new File(baselineDir, 'host_classes.jar'))
             abi.set(new File(baselineDir, 'fairy-abi'))
             hostDex.set(new File(baselineDir, 'minifyWithR8'))
             mapping.set(new File(baselineDir, "mapping/${hostInfo.getProperty('host.varName')}/mapping.txt"))
+            // The transformed provided classpath depends on this linkage task.
+            remoteOriginals.from(resolveJars(publicModules), privateOriginals)
             output.set(layout.buildDirectory.dir("intermediates/fairyLinkage/${variant.name}"))
         }
         def backendClasspath = tasks.register("prepare${name}FairyProvidedClasses", FairyProvidedLink) {
@@ -79,14 +90,7 @@ extensions.add('fairyMinify', [
             owned.set(linkage.flatMap { it.output.file('classes.txt') })
             support.set(linkage.flatMap { it.output.file('support.jar') })
             supportIndex.set(linkage.flatMap { it.output.file('support-modules.tsv') })
-            def index = new File(baselineDir, 'fairy-abi/support-modules.tsv')
-            if (index.isFile()) {
-                def gAVs = index.readLines('UTF-8').findAll { it }.collect { it.split('\t', -1)[0] }.unique()
-                if (gAVs.any { !privateModules.values().contains(it) }) {
-                    throw new GradleException('Fairy: BAR 的后端支持清单包含未登记的宿主私有依赖。')
-                }
-                remoteSupport.from(resolveJars(gAVs))
-            }
+            remoteSupport.from(privateOriginals)
         }
         variant.artifacts.forScope(provided).use(backendClasspath).toTransform(classes, { it.jars }, { it.dirs }, { it.output })
         boolean pluginMinified = variant.isMinifyEnabled()
@@ -216,7 +220,7 @@ abstract class FairyHostAbi extends DefaultTask {
             runtime.putAll(new FairyDexAbi(file.bytes).readClasses())
         }
         if (!runtime) {
-            throw new GradleException('Fairy: 宿主 R8 没有生成 DEX。')
+            throw new GradleException('Fairy: 宿主 R8 输出中没有从 classes*.dex 读到任何类定义。请检查宿主 R8 的 DEX 输出和保留规则，再导出 BAR。')
         }
         Map<String, String> classes = [:]
         Map<String, Map<String, String>> members = [:]
@@ -283,7 +287,7 @@ abstract class FairyHostAbi extends DefaultTask {
                 def actual = runtime[target]
                 if (actual == null || actual.superName != (reader.superName == null ? null : classes.get(reader.superName, reader.superName)) ||
                         actual.interfaces.toSet() != reader.interfaces.collect { classes.get(it, it) }.toSet()) {
-                    throw new GradleException("Fairy: 宿主 DEX 的类型层次与基线不一致：${name} -> ${target}")
+                    throw new GradleException("Fairy: 宿主 DEX 的类型层次与基线不一致：${name} -> ${target}。预期映射后的类存在，且父类和接口与基线一致；请核对宿主 R8 mapping 和 ABI 保留规则后重新导出 BAR。")
                 }
                 Map<String, String> nameMap = members.get(name, [:])
                 reader.accept(new ClassVisitor(Opcodes.ASM9) {
@@ -294,7 +298,7 @@ abstract class FairyHostAbi extends DefaultTask {
                     @Override MethodVisitor visitMethod(int access, String method, String desc, String signature, String[] exceptions) {
                         if (method != '<clinit>') {
                             String mapped = FairyHostAbi.verifyMember(actual.methods, classes, nameMap, name, method, desc, access,
-                                    synthesized.get(name, [:]), normalizedRows)
+                                    synthesized.get(name, [:]), normalizedRows, FairyHostAbi.isInterfaceDefault(reader.access, method, access))
                             if (!method.startsWith('<') && (access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0) {
                                 virtual.add("${name} ${method} ${desc} ${mapped}".toString())
                             }
@@ -354,12 +358,30 @@ abstract class FairyHostAbi extends DefaultTask {
                 .get(type, 'L' + type.replace('.', '/') + ';')
     }
 
+    static boolean isInterfaceDefault(int ownerAccess, String name, int access) {
+        (ownerAccess & Opcodes.ACC_INTERFACE) != 0 && !name.startsWith('<') &&
+                (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0
+    }
+
+    static String mappedDescriptor(String desc, Map classes) {
+        desc.replaceAll(/L([^;]+);/) { all, type -> 'L' + classes.get(type, type) + ';' }
+    }
+
+    static void verifyDefaultMethod(String owner, String name, String desc, String targetOwner, String target,
+                                    String targetDesc, Integer targetAccess) {
+        if (targetAccess != null && (targetAccess & Opcodes.ACC_ABSTRACT) != 0) {
+            throw new GradleException("Fairy: 宿主接口默认方法 ${owner}.${name}:${desc} 在 DEX 中变为 abstract：${targetOwner}.${target}:${targetDesc}。该方法必须在宿主 DEX 中保有默认实现。" +
+                    '请使用 minSdk >= 24 或改用不依赖接口默认实现的 ABI，然后重新导出宿主 BAR。')
+        }
+    }
+
     private static String verifyMember(Map actual, Map classes, Map names, String owner, String name, String desc, int access,
-                                       Map<String, Map<Integer, List<String>>> synthesized = [:], Map<Integer, String> normalizedRows = [:]) {
+                                       Map<String, Map<Integer, List<String>>> synthesized = [:], Map<Integer, String> normalizedRows = [:],
+                                       boolean interfaceDefault = false) {
         if ((access & Opcodes.ACC_PRIVATE) != 0) {
             return name
         }
-        String targetDesc = desc.replaceAll(/L([^;]+);/) { all, type -> 'L' + classes.get(type, type) + ';' }
+        String targetDesc = FairyHostAbi.mappedDescriptor(desc, classes)
         String target = names[name + ':' + desc]
         if (target == null) {
             // Synthesized R8 rows can carry a partially renamed source descriptor that -applymapping cannot match.
@@ -367,7 +389,7 @@ abstract class FairyHostAbi extends DefaultTask {
             if (aliases) {
                 def targets = aliases.values().collect { it[5] }.toSet()
                 if (targets.size() != 1) {
-                    throw new GradleException("Fairy: 宿主 mapping 无法唯一确定合成方法 ${owner}.${name}:${desc} -> ${targets}")
+                    throw new GradleException("Fairy: 宿主 mapping 无法唯一确定合成方法 ${owner}.${name}:${desc}，预期只有一个目标名称，实际候选为 ${targets}。请检查 R8 合成方法映射和 ABI 保留规则。")
                 }
                 target = targets.first()
                 String source = Type.getReturnType(desc).className + ' ' + name + '(' + Type.getArgumentTypes(desc)*.className.join(',') + ')'
@@ -383,7 +405,10 @@ abstract class FairyHostAbi extends DefaultTask {
         int visibility = Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE
         if (targetAccess == null || (targetAccess & Opcodes.ACC_STATIC) != (access & Opcodes.ACC_STATIC) ||
                 ((targetAccess & visibility) != (access & visibility) && (targetAccess & Opcodes.ACC_PUBLIC) == 0)) {
-            throw new GradleException("Fairy: 宿主 DEX 缺少兼容的成员 ${owner}.${name}:${desc} -> ${target}:${targetDesc}")
+            throw new GradleException("Fairy: 宿主 DEX 缺少兼容的成员 ${owner}.${name}:${desc} -> ${target}:${targetDesc}。请核对映射后的成员是否存在、静态性和可见性是否兼容，以及宿主的 R8 保留规则。")
+        }
+        if (interfaceDefault) {
+            FairyHostAbi.verifyDefaultMethod(owner, name, desc, classes.get(owner, owner), target, targetDesc, targetAccess)
         }
         return target
     }
@@ -492,6 +517,7 @@ class FairyDexAbi {
 //导出主题patch
 abstract class FairyLinkageRules extends DefaultTask {
     @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getBaseline()
+    @Classpath abstract ConfigurableFileCollection getRemoteOriginals()
     @Internal abstract DirectoryProperty getAbi()
     @Internal abstract DirectoryProperty getHostDex()
     @Internal abstract RegularFileProperty getMapping()
@@ -503,13 +529,13 @@ abstract class FairyLinkageRules extends DefaultTask {
         File directory = abi.get().asFile
         File metadata = new File(directory, 'abi.properties')
         if (!metadata.isFile() || !mapping.get().asFile.isFile()) {
-            throw new GradleException('Fairy: 混淆宿主 BAR 缺少 ABI 或 mapping，请用 AGP 8.13 宿主脚本重新打包。')
+            throw new GradleException("Fairy: 混淆宿主 BAR 缺少 ${metadata} 或 R8 mapping，或对应路径不是普通文件。请选择完整的 BAR，或用与插件匹配的宿主脚本重新导出。")
         }
         Properties info = new Properties()
         metadata.withInputStream { info.load(it) }
         if (info.getProperty('version') != '2' || info.getProperty('classes') != FairyLinkageRules.sha256(baseline.get().asFile) ||
                 info.getProperty('mapping') != FairyLinkageRules.sha256(mapping.get().asFile)) {
-            throw new GradleException('Fairy: 宿主基线的 ABI、classes 与 mapping 不匹配，请用同一次宿主构建重新生成 BAR。')
+            throw new GradleException("Fairy: BAR 的 ABI 元数据 ${metadata} 未通过校验：要求 version=2 且 host_classes.jar、R8 mapping 的 SHA-256 与记录一致。请使用同一次宿主构建导出的完整 BAR。")
         }
         List<String> indexes = ['classes.txt', 'runtime-types.txt', 'virtual-methods.txt', 'support.jar', 'support-modules.tsv']
         List<File> dex = hostDex.get().asFile.listFiles({ File dir, String name -> name ==~ /classes\d*\.dex/ } as FilenameFilter)?.toList() ?: []
@@ -519,8 +545,9 @@ abstract class FairyLinkageRules extends DefaultTask {
                     File file = new File(directory, name)
                     !file.isFile() || info.getProperty('abi.' + name) != FairyLinkageRules.sha256(file)
                 }) {
-            throw new GradleException('Fairy: BAR 中的 DEX 或 ABI 索引与宿主构建记录不匹配，请重新打包宿主。')
+            throw new GradleException("Fairy: BAR 中的 DEX 或 ABI 索引与宿主构建记录 ${metadata} 不匹配。请检查 classes*.dex 和 ${indexes} 是否齐全且指纹一致，并使用同一次宿主构建导出的完整 BAR。")
         }
+        FairyLinkageRules.verifyLegacyDefaults(directory, dex, [baseline.get().asFile, new File(directory, 'support.jar')] + remoteOriginals.files)
         File out = output.get().asFile
         out.mkdirs()
         for (String name : indexes) {
@@ -541,7 +568,40 @@ abstract class FairyLinkageRules extends DefaultTask {
         digest.digest().encodeHex().toString()
     }
 
-    static void validateProgram(File abi, File classes, List<File> classpath) {
+    private static void verifyLegacyDefaults(File directory, List<File> dex, Collection<File> originals) {
+        Map<String, String> classes = readClassMappings(directory)
+        Map<String, Map<String, String>> virtual = [:]
+        new File(directory, 'virtual-methods.txt').eachLine('UTF-8') { line ->
+            def row = line.tokenize(' ')
+            if (row) {
+                virtual.computeIfAbsent(row[0]) { [:] }[row[1] + ':' + row[2]] = row[3]
+            }
+        }
+        def runtime = [:]
+        dex.each { file -> runtime.putAll(new FairyDexAbi(file.bytes).readClasses()) }
+        originals.each { jar ->
+            FairyLinkageRules.readJar(jar) { ClassReader reader ->
+                String owner = reader.className
+                String targetOwner = classes[owner]
+                def methods = runtime[targetOwner]?.methods
+                Map<String, String> names = virtual[owner]
+                if (!methods || !names || (reader.access & Opcodes.ACC_INTERFACE) == 0) return
+                reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                        String target = names[name + ':' + desc]
+                        if (target != null && FairyHostAbi.isInterfaceDefault(reader.access, name, access)) {
+                            String targetDesc = FairyHostAbi.mappedDescriptor(desc, classes)
+                            FairyHostAbi.verifyDefaultMethod(owner, name, desc, targetOwner, target, targetDesc,
+                                    methods[target + ':' + targetDesc])
+                        }
+                        return null
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES)
+            }
+        }
+    }
+
+    private static Map<String, String> readClassMappings(File abi) {
         Map<String, String> host = [:]
         new File(abi, 'classes.txt').eachLine('UTF-8') { line ->
             def pair = line.tokenize(' ')
@@ -549,6 +609,11 @@ abstract class FairyLinkageRules extends DefaultTask {
                 host[pair[0]] = pair[1]
             }
         }
+        host
+    }
+
+    static void validateProgram(File abi, File classes, List<File> classpath) {
+        Map<String, String> host = readClassMappings(abi)
         Set<String> runtimeNames = new HashSet<>(new File(abi, 'runtime-types.txt').readLines('UTF-8'))
         Map<String, Map<String, String>> virtual = [:]
         new File(abi, 'virtual-methods.txt').eachLine('UTF-8') { line ->
@@ -561,7 +626,7 @@ abstract class FairyLinkageRules extends DefaultTask {
         def inspect = { ClassReader reader, boolean fromProgram ->
             String name = reader.className
             if (fromProgram && (host.containsKey(name) || runtimeNames.contains(name))) {
-                throw new GradleException("Fairy: 插件程序输入与宿主重复定义 ${name}。")
+                throw new GradleException("Fairy: 插件程序 JAR ${classes} 与宿主重复定义类型 ${name}。请对照 ${abi} 下的 classes.txt 和 runtime-types.txt，移除插件侧重复实现或重命名类型。")
             }
             headers[name] = reader.interfaces.toList() + [reader.superName]
             if (!fromProgram && host.containsKey(name)) {
@@ -597,7 +662,7 @@ abstract class FairyLinkageRules extends DefaultTask {
                         String fromConflict = originalToMapped.putIfAbsent(from, to)
                         String toConflict = mappedToOriginal.putIfAbsent(to, from)
                         if ((fromConflict != null && fromConflict != to) || (toConflict != null && toConflict != from)) {
-                            throw new GradleException("Fairy: ${name} 的宿主继承方法映射冲突：${parent}.${from} -> ${to}。")
+                            throw new GradleException("Fairy: 插件类型 ${name} 的宿主继承方法映射冲突：${parent}.${from} -> ${to}，已有正向映射 ${fromConflict}、反向映射 ${toConflict}。请核对继承关系和 ${abi} 中的虚方法映射。")
                         }
                     }
                 }
@@ -605,7 +670,7 @@ abstract class FairyLinkageRules extends DefaultTask {
             methods.each { method ->
                 String to = originalToMapped.get(method, method)
                 if (mappedToOriginal.containsKey(to) && mappedToOriginal[to] != method) {
-                    throw new GradleException("Fairy: ${name}.${method} 会与宿主继承方法 ${mappedToOriginal[to]} 混淆为同一签名 ${to}。")
+                    throw new GradleException("Fairy: 插件方法 ${name}.${method} 与宿主继承方法 ${mappedToOriginal[to]} 将映射为同一签名 ${to}。请调整插件方法，或用修正宿主映射后重新导出的 BAR。")
                 }
             }
         }
@@ -638,7 +703,7 @@ abstract class FairyProvidedLink extends DefaultTask {
         // Jetifier can materialize the file dependency under a different path.
         def hostJars = jars.get().findAll { it.asFile.canonicalFile == original || it.asFile.name == 'jetified-host_classes.jar' }
         if (hostJars.size() != 1) {
-            throw new GradleException('Fairy: 无法在 AGP provided classpath 中唯一确定宿主基线 JAR。')
+            throw new GradleException("Fairy: 预期在 AGP provided classpath 中找到唯一的宿主基线 JAR ${original} 或其 Jetifier 副本 jetified-host_classes.jar，实际匹配项为 ${hostJars}。请检查宿主基线依赖是否缺失或重复。")
         }
         File hostJar = hostJars[0].asFile
         File out = output.get().asFile
@@ -681,7 +746,7 @@ abstract class FairyProvidedLink extends DefaultTask {
                     }
                 }
             }
-            if (required) throw new GradleException("Fairy: 仓库制品未提供 BAR 所需的后端类型 ${required}。")
+            if (required) throw new GradleException("Fairy: 插件解析到的仓库制品未提供宿主 BAR 要求的后端类型 ${required}。请核对宿主私有依赖制品是否与导出 BAR 时一致。")
         }
     }
 }
@@ -702,7 +767,7 @@ abstract class FairyPluginProgram extends DefaultTask {
 
     @TaskAction void bind() {
         if (minApi.get() < 24) {
-            throw new GradleException('Fairy: 混淆宿主基线暂不支持 minSdk < 24 的插件跨 APK 接口 desugaring。')
+            throw new GradleException('Fairy: 使用混淆宿主基线时，插件 minSdk 必须至少为 24；低于 24 不支持跨 APK 接口 desugaring。请提高插件变体的 minSdk，或改用非混淆宿主 BAR。')
         }
         File directory = abi.get().asFile
         File jar = output.get().asFile
@@ -718,11 +783,11 @@ abstract class FairyPluginProgram extends DefaultTask {
                     }
                     ZipFile source = extra.getEntry(name) != null ? extra : original
                     if (source.getEntry(name) == null) {
-                        throw new GradleException("Fairy: 插件程序输入重复提供宿主 Maven 类型 ${name}，请排除插件侧实现。")
+                        throw new GradleException("Fairy: 插件程序输入重复提供宿主 Maven 类型 ${name}，而基线 JAR 和 ABI 支持 JAR 中均无对应类可供比对。请排除插件侧实现，改用 BAR 声明的依赖。")
                     }
                     byte[] provided = source.getInputStream(source.getEntry(name)).withCloseable { it.readAllBytes() }
                     if (!Arrays.equals(bytes, provided)) {
-                        throw new GradleException("Fairy: 插件与宿主同时定义 ${name}，且字节码不同。请统一依赖版本或排除插件侧实现。")
+                        throw new GradleException("Fairy: 插件与宿主同时定义了类 ${name}，但两份字节码不同。请统一依赖版本，或从插件打包输入排除重复实现。")
                     }
                     return false
                 })
@@ -763,7 +828,7 @@ abstract class FairyPluginProgram extends DefaultTask {
                 byte[] bytes = content()
                 if (include(name, bytes)) {
                     if (!seen.add(name)) {
-                        throw new GradleException("Fairy: 插件程序输入重复定义 ${name}。")
+                        throw new GradleException("Fairy: 生成插件 JAR ${archive} 时发现类条目 ${name} 重复。请检查插件源码和依赖，只保留一份类定义。")
                     }
                     def entry = new ZipEntry(name)
                     entry.time = 0

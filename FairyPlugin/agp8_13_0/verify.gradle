@@ -45,14 +45,14 @@ abstract class FairyVerifyApk extends DefaultTask {
 
     @TaskAction void verify() {
         def outputs = artifactsLoader.load(apkDirectory.get())
-        if (!outputs?.elements) throw new GradleException('Fairy: 找不到最终插件 APK 的 AGP 产物清单。')
+        if (!outputs?.elements) throw new GradleException('Fairy: 找不到待校验的插件 APK：AGP 产物清单缺失或没有 APK 条目。请重新打包当前插件变体，保留 APK 和 AGP 产物清单。')
         File work = java.nio.file.Files.createTempDirectory(temporaryDir.toPath(), 'proto-').toFile()
         try {
             new ZipFile(bar.get().asFile).withCloseable { baseline ->
                 def info = new Properties()
                 required(baseline, 'HostInfo.prop') { info.load(it) }
                 String host = info.getProperty('host.applicationId')
-                if (!host) throw new GradleException('Fairy: BAR 缺少宿主 applicationId。')
+                if (!host) throw new GradleException('Fairy: 宿主 BAR 的 HostInfo.prop 缺少非空的 host.applicationId，无法校验插件 APK。请重新导出宿主 BAR。')
                 boolean minified = info.getProperty('host.minifyEnabled', 'false').toBoolean()
                 def dexCheck = FairyApkDexVerifier.readHost(baseline, minified, bootClasspath.files)
                 File hostProto = convert(bar.get().asFile, new File(work, 'host.zip'))
@@ -78,7 +78,7 @@ abstract class FairyVerifyApk extends DefaultTask {
                         logger.lifecycle("[Fairy] ${apk.name} 对照 ${barName.get()}：未发现确证问题（检查 ${resourceCounts.references} 处宿主/共享资源引用，${resourceCounts.xml} 个编译 XML）。")
                     }
                 }
-                if (failures) throw new GradleException("[Fairy] 最终插件 APK 校验失败（宿主 BAR：${barName.get()}）：\n${failures.join('\n')}")
+                if (failures) throw new GradleException("[Fairy] 最终插件 APK 校验失败（宿主 BAR：${barName.get()}）：\n${failures.join('\n')}\n  资源问题请核对 BAR 的共享资源和稳定 ID；DEX 问题请检查重复实现或核对宿主映射和 ABI。")
                 if (incomplete) logger.lifecycle('[Fairy] 以上无法确认的引用不计为校验通过。')
                 logger.lifecycle('[Fairy] 仅检查静态符号和有类型的资源引用；不覆盖反射、JNI、资源动态查找或失去原名称后仍指向有效 ID 的情况。')
             }
@@ -97,7 +97,7 @@ abstract class FairyVerifyApk extends DefaultTask {
 
     static def required(ZipFile archive, String path, Closure read) {
         def entry = archive.getEntry(path)
-        if (entry == null) throw new GradleException("Fairy: ${new File(archive.name).name} 缺少 ${path}，无法校验。")
+        if (entry == null) throw new GradleException("Fairy: 归档 ${new File(archive.name).name} 缺少必需条目 ${path}，无法校验最终插件 APK。请重新生成该归档，并检查缺失条目。")
         archive.getInputStream(entry).withCloseable(read)
     }
 }
@@ -136,11 +136,11 @@ class FairyApkResourceVerifier {
             def attrs = manifest.element.attributeList
             String target = attrs.find { it.name == 'hostApplicationId' && !it.namespaceUri }?.value
             if (target == null) target = attrs.find { it.name == 'sharedUserId' && it.namespaceUri == ANDROID_NS }?.value
-            if (target != hostPackage) throw new GradleException("[Fairy] ${apkName} 不是依赖此 BAR 的非独立插件（Manifest：${target ?: '未声明宿主'}，BAR：${hostPackage}）。")
+            if (target != hostPackage) throw new GradleException("[Fairy] ${apkName} 不是依赖此 BAR 的非独立插件（Manifest：${target ?: '未声明宿主'}，BAR：${hostPackage}）。请核对 Manifest 的 hostApplicationId（未声明时检查 android:sharedUserId），并使用匹配的宿主 BAR 重新构建。")
             if (attrs.any { !it.namespaceUri && it.name == 'split' && it.value } ||
                     attrs.any { it.namespaceUri == ANDROID_NS && it.name == 'isSplitRequired' &&
                             (it.value == 'true' || (it.hasCompiledItem() && it.compiledItem.prim.booleanValue)) }) {
-                throw new GradleException('[Fairy] 暂不校验依赖其他拆分包的 APK；请使用可单独安装的 APK 输出。')
+                throw new GradleException('[Fairy] 最终插件 APK 校验不支持必须与其他拆分包一起安装的 APK。请检查 Manifest 的 split 和 android:isSplitRequired，并改用可单独安装的 APK。')
             }
             def table = readTable(archive)
             Map<Integer, String> pluginNames = [:]
@@ -238,12 +238,12 @@ class FairyApkDexVerifier {
         FairyApkDexVerifier v = new FairyApkDexVerifier(minified, bootClasspath)
         String index = minified ? 'fairy-abi/classes.txt' : 'fairy-dependencies/runtime-types.txt'
         ZipEntry entry = bar.getEntry(index)
-        if (entry == null) throw new GradleException("Fairy: 宿主 BAR 缺少 ${index}：${bar.name}")
+        if (entry == null) throw new GradleException("Fairy: 宿主 BAR ${bar.name} 缺少 ${index}，无法校验最终插件 APK。请重新导出包含对应类索引的宿主 BAR。")
         bar.getInputStream(entry).withReader('UTF-8') { Reader reader ->
             reader.eachLine { String line ->
                 if (!line.trim().isEmpty()) {
                     String[] parts = line.trim().split(/\s+/)
-                    if (parts.length != (minified ? 2 : 1)) throw new GradleException("Fairy: ${index} 索引项无效：${line}")
+                    if (parts.length != (minified ? 2 : 1)) throw new GradleException("Fairy: 宿主 BAR 的 ${index} 含有格式无效的记录：${line}。混淆索引要求两列（原始类名、映射后类名），非混淆索引要求一列（运行时类名）。请重新导出 BAR。")
                     if (minified) v.mapped.put(parts[0], parts[1]); else v.runtime.add(parts[0])
                 }
             }
@@ -253,10 +253,10 @@ class FairyApkDexVerifier {
             for (ZipEntry e : dexEntries(bar, 'minifyWithR8/')) {
                 for (Def d : readDex(bar, e).defs) {
                     Def prev = v.host.putIfAbsent(d.name, d)
-                    if (prev != null) throw new GradleException("Fairy: 宿主 ${e.name} 与 ${prev.entry} 重复定义 L${d.name};")
+                    if (prev != null) throw new GradleException("Fairy: 宿主 ${e.name} 与 ${prev.entry} 重复定义 L${d.name};。请检查宿主重复输入和 R8 DEX，重新导出 BAR。")
                 }
             }
-            if (v.host.isEmpty()) throw new GradleException("Fairy: 宿主 BAR 的 minifyWithR8/classes*.dex 缺少类定义：${bar.name}")
+            if (v.host.isEmpty()) throw new GradleException("Fairy: 宿主 BAR ${bar.name} 未在 minifyWithR8/classes*.dex 中提供任何类定义，无法读取宿主 ABI。请检查宿主 R8 产物并重新导出 BAR。")
             v.runtime.addAll(v.host.keySet())
         }
         return v
@@ -364,7 +364,7 @@ class FairyApkDexVerifier {
             byte[] bytes = zip.getInputStream(e).withCloseable { InputStream input -> input.readAllBytes() }
             return new ReaderDex(bytes).parse(e.name)
         } catch (RuntimeException | IOException failure) {
-            throw new GradleException("Fairy: 无法读取 ${zip.name}!/${e.name} 的 DEX 符号或定义", failure)
+            throw new GradleException("Fairy: 无法读取 ${zip.name}!/${e.name} 的 DEX 符号或定义。请检查归档中的 DEX 是否完整，并参考下方读取异常。", failure)
         }
     }
 
@@ -493,11 +493,11 @@ class FairyApkDexVerifier {
                 value |= (n & 127) << shift
                 if (n < 128) return value
             }
-            throw new IllegalArgumentException('DEX ULEB128 无效')
+            throw new IllegalArgumentException('DEX 中的无符号 LEB128（ULEB128）整数编码无效')
         }
         private static void span(int p, int n, int stride, int start, int end) {
             require(n >= 0 && ((n == 0 && p == 0) || (p >= start && p + (long) n * stride <= end)))
         }
-        private static void require(boolean valid) { if (!valid) throw new IllegalArgumentException('DEX 头部、偏移或索引无效') }
+        private static void require(boolean valid) { if (!valid) throw new IllegalArgumentException('DEX 结构无效：头部、偏移或索引不符合格式要求') }
     }
 }

@@ -75,10 +75,12 @@ abstract class FairyVerifyApk extends DefaultTask {
                         failures.add("${apk.name}：${errors.size()} 项问题\n  ${errors.take(30).join('\n  ')}" +
                                 (errors.size() > 30 ? "\n  另有 ${errors.size() - 30} 项同类问题。" : ''))
                     } else {
-                        logger.lifecycle("[Fairy] ${apk.name} 对照 ${barName.get()}：未发现确证问题（检查 ${resourceCounts.references} 处宿主/共享资源引用，${resourceCounts.xml} 个编译 XML）。")
+                        logger.lifecycle("[Fairy] ${apk.name} 对照 ${barName.get()}：未发现确证问题（检查 ${resourceCounts.references} 处宿主/插件资源引用，${resourceCounts.xml} 个编译 XML）。")
                     }
                 }
-                if (failures) throw new GradleException("[Fairy] 最终插件 APK 校验失败（宿主 BAR：${barName.get()}）：\n${failures.join('\n')}\n  资源问题请核对 BAR 的共享资源和稳定 ID；DEX 问题请检查重复实现或核对宿主映射和 ABI。")
+                if (failures) {
+                    throw new GradleException("[Fairy] 最终插件 APK 校验失败（宿主 BAR：${barName.get()}）：\n${failures.join('\n')}\n  资源问题请核对插件的资源包 ID 和 BAR 中宿主资源的引用；DEX 问题请检查重复实现或核对宿主映射和 ABI。")
+                }
                 if (incomplete) logger.lifecycle('[Fairy] 以上无法确认的引用不计为校验通过。')
                 logger.lifecycle('[Fairy] 仅检查静态符号和有类型的资源引用；不覆盖反射、JNI、资源动态查找或失去原名称后仍指向有效 ID 的情况。')
             }
@@ -107,7 +109,6 @@ class FairyApkResourceVerifier {
     private final String hostPackage
     private final Map<Integer, String> hostNames = [:]
     private final Map<Integer, String> stableNames = [:]
-    private final Map<String, Integer> hostAttrIds = [:]
 
     FairyApkResourceVerifier(ZipFile bar, File proto, String hostPackage) {
         this.hostPackage = hostPackage
@@ -124,7 +125,6 @@ class FairyApkResourceVerifier {
                 if (id >>> 24 == 0x7f) {
                     String stable = stableNames[id]
                     hostNames[id] = stable ?: name
-                    if (isAttr(id) && hasName(hostNames[id])) hostAttrIds[hostNames[id]] = id
                 }
             }
         }
@@ -147,24 +147,16 @@ class FairyApkResourceVerifier {
             Set<String> xml = ['AndroidManifest.xml'] as Set
             int references = 0
             eachEntry(table) { int id, String name, entry ->
-                if (id >>> 24 != 0x7f) return
-                pluginNames[id] = name
-                if (isHostRange(id)) errors.add("资源分段：插件定义 ${name} (${hex(id)}) 占用了宿主号段。".toString())
-                if (isAttr(id) && hasName(name)) {
-                    String hostName = hostNames[id]
-                    Integer otherId = hostAttrIds[name]
-                    if (!name.startsWith('attr/')) errors.add("资源分段：${hex(id)} 的共享 attr 号段被 ${name} 占用。".toString())
-                    if (hasName(hostName) && hostName != name) errors.add("共享 attr ${hex(id)}：插件 ${name}，宿主 ${hostName}。".toString())
-                    if (otherId != null && otherId != id) errors.add("共享 ${name}：插件 ${hex(id)}，宿主 ${hex(otherId)}。".toString())
-                }
+                if (id >>> 24 != 0x6f) errors.add("插件定义 ${name} (${hex(id)}) 不属于预期的包 ID 0x6f。".toString())
+                else pluginNames[id] = name
             }
             def checkRef = { int id, String label, String where ->
-                if (id >>> 24 != 0x7f || !(isHostRange(id) || isAttr(id))) return
+                int owner = id >>> 24
+                if (id == 0 || owner == 0x01) return
                 references++
-                String expected = hostNames[id]
-                if (expected == null && isAttr(id)) expected = pluginNames[id]
+                String expected = owner == 0x7f ? hostNames[id] : owner == 0x6f ? pluginNames[id] : null
                 if (expected == null) {
-                    errors.add("${where}：${hex(id)} 在 ${isAttr(id) ? '宿主与插件的共享 attr' : '宿主 BAR'} 资源表中不存在。".toString())
+                    errors.add("${where}：${hex(id)} 不属于宿主 BAR 或插件资源表中的资源。".toString())
                     return
                 }
                 String expectedName = label ? label.substring(label.lastIndexOf(':') + 1) : null
@@ -211,11 +203,8 @@ class FairyApkResourceVerifier {
         }
     }
 
-    private static boolean isAttr(int id) { (id >>> 16) == 0x7f01 }
-    private static boolean isHostRange(int id) { (id >>> 24) == 0x7f && (id >>> 16) >= 0x7f30 }
     private static boolean hasName(String name) {
-        name && name.contains('/') && !name.endsWith('/') && !name.endsWith('/0_resource_name_obfuscated') &&
-                !(name ==~ /.*\/public_static_final_(host|plugin)_.+/)
+        name && name.contains('/') && !name.endsWith('/') && !name.endsWith('/0_resource_name_obfuscated')
     }
     private static String hex(int id) { String.format('0x%08x', id) }
 }
