@@ -3,6 +3,7 @@ import java.nio.ByteOrder
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.regex.Pattern
+import java.util.zip.ZipFile
 
 apply from: buildscript.sourceURI.resolve('minify.gradle')
 def fairyMinify = extensions.findByName('fairyMinify')
@@ -18,6 +19,8 @@ configurations {
 class FaiyExt {
     private boolean requireHostVersion = true;
     boolean verifyBuiltApk = false
+    String hostPreviewPrefix
+    File hostPreviewAar
 
     public boolean getRequireHostVersion() {
         return requireHostVersion
@@ -38,6 +41,7 @@ def hostInfo = new Properties()
 def baselineAvailable = false
 def linkedDexChecks = [:]
 def modernVariants = [:]
+def preparePreviewResources
 Map<String, String> variantTaskBuildTypes = [:]
 Map<String, String> publicModules = [:], privateModules = [:]
 Map<String, List<String>> mavenFingerprints = [:]
@@ -139,6 +143,49 @@ androidComponents.finalizeDsl { dsl ->
     } else if (baselineDir.exists()) {
         project.delete(baselineDir)
     }
+    def hostPackage = hostInfo.getProperty('host.applicationId')
+    def prefix = fairyExtension.hostPreviewPrefix ?: hostPackage
+    boolean hasHostAlias = false
+    if (hostPackage) {
+        project.apply from: buildscript.sourceURI.resolve('../host-preview-resources.gradle')
+        hasHostAlias = fairyHasHostPreviewNamespace(dsl, prefix)
+    }
+    def ideProperties = gradle.startParameter.projectProperties
+    // Studio also sets invoked.from.ide when it runs a normal build.
+    boolean studioSync = gradle.startParameter.taskNames.isEmpty() &&
+            ideProperties['android.injected.invoked.from.ide'] == 'true' &&
+            ideProperties['android.injected.build.model.only'] == 'true'
+    boolean idePreviewAttached = false
+    if (studioSync && plugins.hasPlugin('com.android.application') &&
+            (hasHostAlias || fairyExtension.hostPreviewAar != null)) {
+        File aar = fairyExtension.hostPreviewAar
+        if (aar == null) {
+            File debugBar = resolveBaseline('debug')
+            if (debugBar != null) {
+                def info = debugBar == selectedBaseline ? hostInfo : new ZipFile(debugBar).withCloseable { zip ->
+                    def metadata = new Properties()
+                    def entry = zip.getEntry('HostInfo.prop')
+                    if (entry != null) zip.getInputStream(entry).withCloseable { metadata.load(it) }
+                    metadata
+                }
+                def hostVariant = info.getProperty('host.varName')
+                if (hostVariant) aar = new File(debugBar.parentFile, "host-preview-${hostVariant.capitalize()}.aar")
+            }
+        }
+        if (aar?.isFile()) {
+            configurations.matching { it.name == 'debugImplementation' }.configureEach { configuration ->
+                configuration.dependencies.add(project.dependencies.create(project.files(aar)))
+            }
+            idePreviewAttached = true
+        } else if (aar != null) {
+            logger.warn("Fairy: 找不到预览 AAR ${aar}，请先导出宿主预览 AAR，或配置 fairy.hostPreviewAar。")
+        } else {
+            logger.warn("Fairy: 无法从 ${project.path} 的 Debug BAR 定位预览 AAR，请配置 fairy.hostPreviewAar。")
+        }
+    }
+    if (hasHostAlias && !idePreviewAttached) {
+        preparePreviewResources = fairyPrepareHostPreviewResources(dsl, prefix, hostPackage, null)
+    }
 }
 
 gradle.taskGraph.whenReady { graph ->
@@ -172,6 +219,12 @@ afterEvaluate {
         def taskSuffix = varName.capitalize()
         def preBuild = tasks.named("pre${taskSuffix}Build")
         def mergeResources = tasks.named(isApplicationModule ? "merge${taskSuffix}Resources" : "package${taskSuffix}Resources")
+        if (preparePreviewResources != null) {
+            preBuild.configure { dependsOn(preparePreviewResources) }
+            def resourceInputs = [mergeResources.name, "package${taskSuffix}Resources", "generate${taskSuffix}Resources",
+                                  "map${taskSuffix}SourceSetPaths", "process${taskSuffix}NavigationResources"]*.toString()
+            tasks.matching { it.name in resourceInputs }.configureEach { dependsOn(preparePreviewResources) }
+        }
         def baselineTaskNames = [preBuild.name, mergeResources.name]
         if (isApplicationModule) {
             baselineTaskNames.addAll(["process${taskSuffix}Resources", "process${taskSuffix}Manifest",

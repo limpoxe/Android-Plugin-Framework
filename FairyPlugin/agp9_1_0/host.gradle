@@ -3,9 +3,11 @@ import org.gradle.api.tasks.options.Option
 
 import javax.inject.Inject
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.time.LocalDateTime
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -313,6 +315,30 @@ afterEvaluate {
             }
         }
 
+        // AGP skips non-values dependency resources in this merge when dependency precompilation is enabled.
+        boolean fullMerge = 'false'.equalsIgnoreCase(providers.gradleProperty('android.precompileDependenciesResources').orNull)
+        def mergedRes = null
+        def navigationRes = null
+        if (fullMerge) {
+            def rawResDir = layout.buildDirectory.dir("intermediates/fairyHostPreviewRes/${varDirName}")
+            def mergeResources = tasks.named("merge${varName.capitalize()}Resources")
+            mergeResources.configure { it.mergedNotCompiledResourcesOutputDirectory.set(rawResDir) }
+            mergedRes = mergeResources.flatMap { it.mergedNotCompiledResourcesOutputDirectory }
+            // AGP merges navigation XML separately from the main resource tree.
+            navigationRes = tasks.named("process${varName.capitalize()}NavigationResources").flatMap { it.outputDir }
+        }
+        tasks.register("bundle${varName.capitalize()}FairyPreviewAar", FairyHostPreviewAar) {
+            group = 'fairy'
+            description = "Bundle the ${varName} host's merged resources for layout preview."
+            completeResourceMerge.set(fullMerge)
+            hostApplicationId.set(applicationId)
+            previewAar.set(layout.buildDirectory.file("distributions/host-preview-${varName.capitalize()}.aar"))
+            if (fullMerge) {
+                mergedResources.from(mergedRes, navigationRes)
+                resourceSymbols.set(linkResources.flatMap { it.textSymbolOutputFileProperty })
+            }
+        }
+
         def minified = minifiedHostVariants[varName]
         def attachHostAbi = minified == null ? null : fairyMinify.publishHost(varName, exported, minified)
 
@@ -401,6 +427,55 @@ afterEvaluate {
         it.startsWith("assemble") || it.startsWith("build")
     } != null) {
         //nothing
+    }
+}
+
+abstract class FairyHostPreviewAar extends DefaultTask {
+    @Input abstract Property<Boolean> getCompleteResourceMerge()
+    @Input abstract Property<String> getHostApplicationId()
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getMergedResources()
+    @Optional @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getResourceSymbols()
+    @OutputFile abstract RegularFileProperty getPreviewAar()
+
+    @TaskAction
+    void bundle() {
+        if (!completeResourceMerge.get()) {
+            throw new GradleException('Fairy: Preview AAR export requires -Pandroid.precompileDependenciesResources=false to include dependency resources in the raw merge.')
+        }
+
+        Map<String, Path> resources = new TreeMap<>()
+        mergedResources.each { File dir ->
+            Path root = dir.toPath()
+            Files.walk(root).withCloseable { paths ->
+                paths.filter { Files.isRegularFile(it) }.forEach { Path file ->
+                    String name = 'res/' + root.relativize(file).toString().replace(File.separator, '/')
+                    if (resources.putIfAbsent(name, file) != null) {
+                        throw new GradleException("Fairy: Duplicate resource in preview AAR: ${name}")
+                    }
+                }
+            }
+        }
+
+        def emptyJar = new ByteArrayOutputStream()
+        new ZipOutputStream(emptyJar).withCloseable { it.finish() }
+        String manifest = "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"${hostApplicationId.get()}\" />\n"
+        Path output = previewAar.get().asFile.toPath()
+        Files.createDirectories(output.parent)
+        new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(output))).withCloseable { zip ->
+            FairyHostPreviewAar.putEntry(zip, 'AndroidManifest.xml') { zip.write(manifest.getBytes('UTF-8')) }
+            FairyHostPreviewAar.putEntry(zip, 'classes.jar') { zip.write(emptyJar.toByteArray()) }
+            FairyHostPreviewAar.putEntry(zip, 'R.txt') { Files.copy(resourceSymbols.get().asFile.toPath(), zip) }
+            FairyHostPreviewAar.putEntry(zip, 'res/') { }
+            resources.each { name, file -> FairyHostPreviewAar.putEntry(zip, name) { Files.copy(file, zip) } }
+        }
+    }
+
+    private static void putEntry(ZipOutputStream zip, String name, Closure write) {
+        def entry = new ZipEntry(name)
+        entry.setTimeLocal(LocalDateTime.of(2000, 1, 1, 0, 0))
+        zip.putNextEntry(entry)
+        write.call()
+        zip.closeEntry()
     }
 }
 
