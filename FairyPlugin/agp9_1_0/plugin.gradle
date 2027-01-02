@@ -147,7 +147,7 @@ androidComponents.finalizeDsl { dsl ->
     def prefix = fairyExtension.hostPreviewPrefix ?: hostPackage
     boolean hasHostAlias = false
     if (hostPackage) {
-        project.apply from: buildscript.sourceURI.resolve('../host-preview-resources.gradle')
+        project.apply from: buildscript.sourceURI.resolve('preview.gradle')
         hasHostAlias = fairyHasHostPreviewNamespace(dsl, prefix)
     }
     def ideProperties = gradle.startParameter.projectProperties

@@ -1,0 +1,75 @@
+import java.util.regex.Pattern
+
+ext.fairyHasHostPreviewNamespace = { dsl, String prefix ->
+    dsl.sourceSets.getByName('main').res.srcDirs.any { dir ->
+        fileTree(dir).matching { include '**/*.xml' }.files.any { xml ->
+            def content = xml.getText('UTF-8')
+            content.contains("xmlns:${prefix}") && FairyHostPreviewNamespaceFilter.rewrite(content, prefix, prefix) != content
+        }
+    }
+}
+
+ext.fairyPrepareHostPreviewResources = { dsl, String prefix, String hostPackage, String previewBuildType ->
+    if (!(prefix ==~ /[A-Za-z_][A-Za-z0-9_.-]*/) ||
+            prefix.toLowerCase(Locale.ROOT).startsWith('xml') || prefix in ['android', 'tools', 'aapt', 'app']) {
+        throw new GradleException("Fairy: 无效或已保留的宿主预览 XML 前缀：${prefix}")
+    }
+    def main = dsl.sourceSets.getByName('main').res
+    def original = main.srcDirs.toList()
+    if (previewBuildType) {
+        def preview = dsl.sourceSets.getByName(previewBuildType)
+        original.each { preview.res.srcDir(it) }
+    }
+    def staged = layout.buildDirectory.dir('generated/fairyHostPreviewRes')
+    main.setSrcDirs(original.indices.collect { index -> staged.get().dir("${index}").asFile })
+
+    tasks.register('prepareFairyHostPreviewResources', Sync) {
+        inputs.property('hostNamespacePrefix', prefix)
+        inputs.property('hostPackage', hostPackage ?: '')
+        into(staged)
+        original.eachWithIndex { directory, index ->
+            from(directory) { into("${index}") }
+        }
+        filteringCharset = 'UTF-8'
+        eachFile { entry ->
+            if (entry.name.endsWith('.xml')) {
+                entry.filter(FairyHostPreviewNamespaceFilter, prefix: prefix, hostPackage: hostPackage)
+            }
+        }
+    }
+}
+
+class FairyHostPreviewNamespaceFilter extends FilterReader {
+    private static final Pattern TAGS = ~/(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<[A-Za-z_](?:[^"'<>]|"[^"]*"|'[^']*')*>/
+    private static final Pattern ATTRIBUTES = ~/(\s+)([A-Za-z_][\w.:\-]*)(\s*=\s*)("[^"]*"|'[^']*')/
+    String prefix
+    String hostPackage
+    private final Reader source
+    private StringReader output
+
+    FairyHostPreviewNamespaceFilter(Reader input) {
+        super(input)
+        source = input
+    }
+
+    static String rewrite(String content, String prefix, String hostPackage) {
+        content.replaceAll(TAGS) { String tag ->
+            if (tag.startsWith('<!') || tag.startsWith('<?')) return tag
+            tag.replaceAll(ATTRIBUTES) { match, space, name, equals, value ->
+                if (name != "xmlns:${prefix}" || value.substring(1, value.length() - 1) != 'http://schemas.android.com/apk/res-auto') {
+                    return match
+                }
+                String quote = value.substring(0, 1)
+                "${space}${name}${equals}${quote}http://schemas.android.com/apk/res/${hostPackage}${quote}".toString()
+            }
+        }
+    }
+
+    private StringReader rewritten() {
+        if (output == null) output = new StringReader(rewrite(source.text, prefix, hostPackage))
+        output
+    }
+
+    @Override int read() { rewritten().read() }
+    @Override int read(char[] chars, int offset, int length) { rewritten().read(chars, offset, length) }
+}
